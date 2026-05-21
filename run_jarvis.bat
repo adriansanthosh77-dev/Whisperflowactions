@@ -10,8 +10,18 @@ echo         JARVIS - Just A Rather Very Intelligent System
 echo ==================================================================
 echo.
 
-:: Kill any leftover Electron HUD from previous run
+:: Kill any leftover processes from previous run
 taskkill /f /fi "WINDOWTITLE eq JARVIS*" /im electron.exe >nul 2>&1
+powershell -NoProfile -Command "Get-Process -Name python* -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'orchestrator' } | Stop-Process -Force" >nul 2>&1
+
+:: Purge stale bytecode — Python *reads* existing .pyc even with -B
+if exist "core\__pycache__" rmdir /s /q "core\__pycache__" >nul 2>&1
+if exist "executors\__pycache__" rmdir /s /q "executors\__pycache__" >nul 2>&1
+if exist "models\__pycache__" rmdir /s /q "models\__pycache__" >nul 2>&1
+if exist "ui\__pycache__" rmdir /s /q "ui\__pycache__" >nul 2>&1
+
+:: Prevent Python from writing OR reading .pyc — forces source-only import
+set PYTHONDONTWRITEBYTECODE=1
 
 :: Check venv
 if not exist "venv\Scripts\python.exe" (
@@ -41,7 +51,7 @@ echo.
 
 :: Launch and show live logs (also write to file for review)
 if not exist "logs" mkdir "logs"
-powershell -NoProfile -Command "$env:KMP_DUPLICATE_LIB_OK='TRUE'; .\venv\Scripts\python.exe core\orchestrator.py 2>&1 | Tee-Object -FilePath 'logs/latest_session.log'"
+powershell -NoProfile -Command "$env:KMP_DUPLICATE_LIB_OK='TRUE'; Write-Output ('=== Session '+(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+' ==='); & .\venv\Scripts\python.exe -u core\orchestrator.py"
 
 :: If we get here, orchestrator exited
 echo.

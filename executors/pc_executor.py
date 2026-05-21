@@ -19,7 +19,7 @@ from typing import Iterable
 
 import pyperclip
 
-from models.intent_schema import IntentResult, Context, ExecutionResult
+from models.intent_schema import IntentResult, IntentType, Context, ExecutionResult
 from core.platform_utils import (
     IS_WINDOWS, IS_MAC, IS_LINUX,
     launch_app as platform_launch,
@@ -61,6 +61,7 @@ SAFE_OPERATIONS = {
     "get_battery_status", "get_current_time", "get_system_health", "get_current_date",
     "get_current_user", "get_ip_address", "get_screen_resolution",
     "empty_recycle_bin", "break_timer", "toggle_night_light", "toggle_focus_assist",
+    "search_memory",
 }
 
 APP_COMMANDS = {
@@ -274,6 +275,8 @@ class PCExecutor:
                 return self._toggle_night_light().as_tuple()
             if op == "toggle_focus_assist":
                 return self._toggle_focus_assist().as_tuple()
+            if op == "search_memory":
+                return self._search_memory(intent).as_tuple()
             # Check plugin operations
             from core.plugin_manager import get_plugin_manager
             plugin_handler = get_plugin_manager().get_operation_handler(op)
@@ -511,7 +514,10 @@ class PCExecutor:
                 elif IS_MAC:
                     subprocess.Popen(["open", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return ExecutionResult(True, f"Launched {app}.")
-            subprocess.Popen([cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if IS_WINDOWS:
+                os.startfile(cmd)  # ShellExecute resolves UWP aliases (calc.exe, etc.)
+            else:
+                subprocess.Popen([cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return ExecutionResult(True, f"Launched {app}.")
         except Exception as e:
             return ExecutionResult(False, f"Failed to launch {app}: {e}")
@@ -656,7 +662,7 @@ class PCExecutor:
                 logger.warning(f"Native brightness failed: {e}")
 
         # Fallback: open Settings
-        return self._open_settings(IntentResult("pc_action", "pc", "", {"page": "display"}, 1.0, "")).as_tuple()
+        return self._open_settings(IntentResult(IntentType.PC_ACTION, "pc", "", {"page": "display"}, 1.0, "")).as_tuple()
 
     def _type_text(self, intent: IntentResult) -> ExecutionResult:
         text = intent.data.get("text") or intent.target
@@ -842,3 +848,46 @@ class PCExecutor:
                 except: continue
                 
         return results
+
+    def _search_memory(self, intent) -> ExecutionResult:
+        from core.feedback_store import get_feedback_store
+        from core.memory_store import get_memory
+        from core.semantic_search import get_embedding_engine
+        scope = intent.data.get("scope", "all")
+        text = intent.data.get("text", intent.raw_text or "")
+        parts = []
+
+        memory = get_memory()
+
+        # Semantic search over fact memory
+        if text:
+            try:
+                engine = get_embedding_engine()
+                engine.ensure_loaded()
+                q_vec = engine.embed(text)
+                semantic_results = memory.semantic_search(q_vec, top_k=5)
+                for fact_text, score in semantic_results:
+                    parts.append(f"[semantic {score:.2f}] {fact_text}")
+            except Exception as e:
+                logger.debug(f"Semantic search unavailable: {e}")
+
+        # FTS fallback over facts
+        if text and not parts:
+            facts = memory.recall(text, limit=5)
+            parts.extend(facts)
+
+        # Search session history from feedback_store FTS
+        store = get_feedback_store()
+        sessions = store.search_sessions(text, limit=5)
+        if sessions:
+            for s in sessions:
+                raw = s.get("raw_text", "")
+                ts = s.get("timestamp", "")[:19]
+                if raw:
+                    parts.append(f"[{ts}] {raw}")
+
+        if not parts:
+            return ExecutionResult(True, "Nothing found in memory yet.")
+
+        result = "\n".join(f"\u0007 {p}" for p in parts[:10])
+        return ExecutionResult(True, f"Memory recall:\n{result}")

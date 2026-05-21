@@ -5,15 +5,16 @@ const parentPid = parseInt(process.argv.find(a => a.startsWith('--parent-pid='))
 if (parentPid > 0) {
   const pollInterval = setInterval(() => {
     try {
-      // process.kill(pid, 0) checks if the process exists without killing it
       process.kill(parentPid, 0);
     } catch {
-      // Parent process no longer exists — close the HUD
       clearInterval(pollInterval);
       app.quit();
     }
   }, 2000);
 }
+
+// Get WebSocket port from args (passed by overlay.py)
+const wsPort = parseInt(process.argv.find(a => a.startsWith('--ws-port='))?.split('=')[1] || '9223', 10);
 
 app.whenReady().then(() => {
   const { width, height } = screen.getPrimaryDisplay().size;
@@ -24,6 +25,7 @@ app.whenReady().then(() => {
     webPreferences: { nodeIntegration: true, contextIsolation: false }
   });
   win.loadFile('index.html');
+  win.webContents.executeJavaScript(`window.WS_PORT = ${wsPort};`);
   win.setAlwaysOnTop(true, 'screen-saver');
   win.setIgnoreMouseEvents(true, { forward: true });
   win.on('closed', () => app.quit());

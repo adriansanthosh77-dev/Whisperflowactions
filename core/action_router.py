@@ -14,7 +14,7 @@ import os
 import logging
 import requests as http_requests
 from urllib.parse import quote_plus
-from models.intent_schema import IntentResult, Context
+from models.intent_schema import IntentResult, IntentType, Context
 from executors.whatsapp_executor import WhatsAppExecutor
 from executors.gmail_executor import GmailExecutor
 from executors.browser_executor import BrowserExecutor
@@ -168,13 +168,13 @@ def resolve_search_url(app_name: str, query: str) -> str:
     name = (app_name or "google").strip().lower()
     encoded = quote_plus(query.strip())
     if not encoded:
-        return resolve_url(name, IntentResult("open_app", name, name, {}, 1.0, ""))
+        return resolve_url(name, IntentResult(IntentType.OPEN_APP, name, name, {}, 1.0, ""))
     if name in SEARCH_URLS:
         return SEARCH_URLS[name].format(query=encoded)
     for key, template in SEARCH_URLS.items():
         if key in name or name in key:
             return template.format(query=encoded)
-    base = resolve_url(name, IntentResult("open_app", name, name, {}, 1.0, ""))
+    base = resolve_url(name, IntentResult(IntentType.OPEN_APP, name, name, {}, 1.0, ""))
     if "google.com/search" in base:
         return base
     return f"https://www.google.com/search?q={quote_plus(name + ' ' + query)}"
@@ -196,19 +196,19 @@ class ActionRouter:
         """
         logger.info(f"Routing: intent={intent.intent}, app={intent.app}")
 
-        if intent.intent == "unknown" or intent.confidence < 0.5:
+        if intent.intent == IntentType.UNKNOWN or intent.confidence < 0.5:
             return False, f"Couldn't understand command. (confidence={intent.confidence:.0%})"
 
-        if intent.intent in ("pc_action", "chat_reflex"):
+        if intent.intent in (IntentType.PC_ACTION, IntentType.CHAT_REFLEX):
             safety = intent.data.get("safety_level", "safe")
             if safety == "forbidden":
                 return False, f"Refused unsafe PC action: {intent.data.get('operation', intent.target)}"
             return pc_executor.execute(intent, context)
 
-        if intent.intent == "chat":
+        if intent.intent == IntentType.CHAT:
             return chat_executor.execute(intent, context)
 
-        if intent.intent == "taught_workflow":
+        if intent.intent == IntentType.TAUGHT_WORKFLOW:
             return browser_executor.run_taught_workflow(intent.data.get("steps", []))
 
         missing = self._check_params(intent)
@@ -226,7 +226,7 @@ class ActionRouter:
                 return False, f"Action failed: {str(e)[:100]}"
 
         # ── 2. open_app — any app, any website ──────────────────────────
-        if intent.intent == "open_app":
+        if intent.intent == IntentType.OPEN_APP:
             url = resolve_url(intent.app or intent.target or "", intent)
             intent.data["url"] = url
             logger.info(f"Opening: {url}")
@@ -236,7 +236,7 @@ class ActionRouter:
                 return False, f"Failed to open {url}: {str(e)[:80]}"
 
         # ── 3. summarize — any open page ─────────────────────────────────
-        if intent.intent == "summarize":
+        if intent.intent == IntentType.SUMMARIZE:
             try:
                 return browser_executor.summarize_page(intent, context)
             except Exception as e:
@@ -244,12 +244,12 @@ class ActionRouter:
 
         # ── 4. browser_action / send_message on unknown app ─────────────
         # Convert to adaptive browser task on whatever page is open
-        if intent.intent in ("browser_action", "send_message", "create_task"):
+        if intent.intent in (IntentType.BROWSER_ACTION, IntentType.SEND_MESSAGE, IntentType.CREATE_TASK):
             if intent.data.get("action") == "search":
                 query = intent.data.get("query") or intent.data.get("text") or intent.target or intent.raw_text
                 url = resolve_search_url(intent.app, query)
                 search_intent = IntentResult(
-                    intent="open_app",
+                    intent=IntentType.OPEN_APP,
                     app=intent.app,
                     target=query,
                     data={"url": url},
@@ -266,7 +266,7 @@ class ActionRouter:
                 if app_name.lower() not in current_url.lower():
                     logger.info(f"Navigating to {target_url} before action")
                     nav_intent = IntentResult(
-                        intent="open_app", app=app_name, target=app_name,
+                        intent=IntentType.OPEN_APP, app=app_name, target=app_name,
                         data={"url": target_url}, confidence=1.0, raw_text=""
                     )
                     ok, msg = browser_executor.open_url(nav_intent, context, wait=True)
@@ -288,7 +288,7 @@ class ActionRouter:
 
     def _check_params(self, intent: IntentResult) -> list[str]:
         missing = []
-        if intent.intent == "send_message" and intent.app in ("whatsapp", "gmail"):
+        if intent.intent == IntentType.SEND_MESSAGE and intent.app in ("whatsapp", "gmail"):
             if not intent.target:
                 missing.append("recipient")
         return missing

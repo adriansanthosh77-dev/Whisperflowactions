@@ -6,9 +6,10 @@ Listens until silence, then returns raw PCM audio bytes.
 """
 
 import io
+import math
+import time
 import wave
 import logging
-import math
 import array
 import os
 import threading
@@ -33,17 +34,17 @@ FRAME_SIZE = int(SAMPLE_RATE * FRAME_DURATION_MS / 1000)  # samples per frame
 # Silence detection config
 SILENCE_THRESHOLD_FRAMES = 12   # ~360ms of silence → stop recording
 MAX_RECORDING_FRAMES = 600      # max ~18s of audio
-MIN_SPEECH_FRAMES = 2           # ignore sub-60ms noises
+MIN_SPEECH_FRAMES = 1           # ignore sub-30ms noises (PTT: 1 frame)
 
 # Pre-roll: keep last 180ms of audio before speech is detected
 PREROLL_FRAMES = 6
 # Ambient noise sampling
 NOISE_SAMPLE_FRAMES = 6
-ENERGY_THRESHOLD_MULTIPLIER = 1.5
+ENERGY_THRESHOLD_MULTIPLIER = 1.2
 FALLBACK_RMS_THRESHOLD = 250
 
 # Silero VAD config
-_VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.3"))
+_VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.2"))
 PTT_FAST_VAD = os.getenv("PTT_FAST_VAD", "true").strip().lower() not in ("0", "false", "no")
 
 
@@ -59,6 +60,12 @@ class AudioCapture:
         self._energy_counter = 0
         # Pre-warm Silero VAD in background so first frame isn't delayed
         threading.Thread(target=self._get_silero_vad, daemon=True).start()
+        # Log audio device info for diagnostics
+        try:
+            device_info = sd.query_devices(device=None, kind='input')
+            logger.info(f"Audio device: {device_info['name']} (channels={device_info['max_input_channels']}, sr={device_info['default_samplerate']})")
+        except Exception as e:
+            logger.warning(f"Audio device query failed: {e}")
 
     def _get_silero_vad(self):
         """Lazy-load Silero VAD on first use (ONNX mode, ~2s load once)."""
@@ -83,23 +90,28 @@ class AudioCapture:
     def get_noise_floor(self) -> float:
         return self._noise_floor or FALLBACK_RMS_THRESHOLD
 
-    def _sample_noise_floor(self, stream) -> float:
-        """Sample ambient noise level. Returns the RMS threshold to use."""
-        # Pre-warm mic by discarding first frames (stale buffer from stream init)
-        for _ in range(5):
+    def _sample_noise_floor(self, stream) -> tuple[float, list[bytes]]:
+        """Sample ambient noise level. Returns (threshold, saved_frames).
+        Warmed-up frames are discarded (stale buffer), but noise sample frames
+        are returned so they can be fed into the pre-roll buffer."""
+        discard = 2
+        for _ in range(discard):
             stream.read(FRAME_SIZE)
         rms_values = []
+        saved = []
         for _ in range(NOISE_SAMPLE_FRAMES):
             raw, _ = stream.read(FRAME_SIZE)
-            rms = self._rms(bytes(raw))
+            raw_bytes = bytes(raw)
+            saved.append(raw_bytes)
+            rms = self._rms(raw_bytes)
             if rms > 0:
                 rms_values.append(rms)
         if rms_values:
             ambient = sum(rms_values) / len(rms_values)
             threshold = ambient * ENERGY_THRESHOLD_MULTIPLIER
-            logger.info(f"Noise floor: {ambient:.0f}, threshold: {threshold:.0f}")
-            return threshold
-        return FALLBACK_RMS_THRESHOLD
+            logger.info(f"Noise floor: ambient={ambient:.0f} threshold={threshold:.0f} saved={len(saved)} frames ({len(saved)*FRAME_DURATION_MS}ms)")
+            return threshold, saved
+        return FALLBACK_RMS_THRESHOLD, saved
 
     def _rms(self, raw_pcm: bytes) -> float:
         shorts = array.array('h', raw_pcm)
@@ -108,9 +120,10 @@ class AudioCapture:
         sum_sq = sum(float(s) ** 2 for s in shorts)
         return math.sqrt(sum_sq / len(shorts))
 
-    def record_until_silence(self, push_to_talk: bool = False) -> Optional[bytes]:
+    def record_until_silence(self, push_to_talk: bool = False, early_audio_callback=None) -> Optional[bytes]:
         self._stop_signal = False
-        logger.info(f"Listening for speech (mode={'PTT' if push_to_talk else 'open'})...")
+        mode_str = "PTT" if push_to_talk else "OPEN"
+        logger.info(f"[AUDIO] ── Starting recording (mode={mode_str}) ──")
 
         frames = []
         self._ring.clear()
@@ -118,33 +131,52 @@ class AudioCapture:
         speech_started = False
         speech_frame_count = 0
         noise_threshold = FALLBACK_RMS_THRESHOLD
+        end_reason = "unknown"
+        early_fired = False
+        last_early_frame = 0
 
         base_silence = SILENCE_THRESHOLD_FRAMES // 2 if push_to_talk else SILENCE_THRESHOLD_FRAMES
         min_speech = MIN_SPEECH_FRAMES if push_to_talk else 4
+        ptt_deadline = time.time() + 10 if push_to_talk else None
+        t_record_start = time.time()
 
         try:
             with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=FRAME_SIZE,
                                    device=None, channels=CHANNELS, dtype='int16') as stream:
-                # Always sample ambient noise floor first
-                noise_threshold = self._sample_noise_floor(stream)
+                t_noise_start = time.time()
+                noise_threshold, noise_frames = self._sample_noise_floor(stream)
+                # Prime pre-roll with noise sample frames so they aren't lost
+                for fb in noise_frames:
+                    self._ring.append(fb)
                 self._noise_floor = noise_threshold / ENERGY_THRESHOLD_MULTIPLIER
+                logger.info(f"[AUDIO] noise_threshold={noise_threshold:.2f} sampled_in={time.time()-t_noise_start:.3f}s pre_roll_primed={len(noise_frames)}")
 
+                frame_count = 0
                 while True:
                     if self._stop_signal:
-                        logger.info("Recording stopped by signal.")
+                        end_reason = "stop_signal"
+                        break
+                    if ptt_deadline and time.time() > ptt_deadline:
+                        end_reason = "ptt_deadline"
+                        logger.warning(f"[AUDIO] PTT 10s hard cap reached")
                         break
 
                     raw, overflowed = stream.read(FRAME_SIZE)
                     raw_bytes = bytes(raw)
+                    frame_count += 1
+                    rms = self._rms(raw_bytes)
 
-                    # Send RMS to HUD every ~90ms for mic visualizer
+                    if frame_count <= 5 or frame_count % 30 == 0:
+                        sr_str = "SPEECH" if speech_started else "PRE"
+                        logger.info(f"[AUDIO] frame#{frame_count} {sr_str} rms={rms:.1f} noise_thr={noise_threshold:.0f} speech_ct={speech_frame_count} silence_ct={silence_count}")
+
+                    # Send RMS to HUD every ~90ms
                     if self._energy_callback:
                         self._energy_counter += 1
                         if self._energy_counter >= 3:
                             self._energy_counter = 0
-                            self._energy_callback(self._rms(raw_bytes))
+                            self._energy_callback(rms)
 
-                    # Maintain pre-roll ring buffer (before speech check)
                     self._ring.append(raw_bytes)
 
                     is_speech = (
@@ -153,43 +185,80 @@ class AudioCapture:
                         else self._is_speech(raw_bytes, noise_threshold)
                     )
 
-                    if is_speech:
-                        if not speech_started:
-                            # Prepend pre-roll buffer so nothing is clipped
-                            frames.extend(list(self._ring))
-                            speech_started = True
-                        frames.append(raw_bytes)
-                        silence_count = 0
-                        speech_frame_count += 1
-                    elif speech_started:
-                        frames.append(raw_bytes)
-                        silence_count += 1
-
-                        # Dynamic silence timeout based on speech duration so far
-                        elapsed_ms = speech_frame_count * FRAME_DURATION_MS
-                        if elapsed_ms < 500:
-                            effective_limit = 4          # 120ms for short commands
-                        elif elapsed_ms < 2000:
-                            effective_limit = base_silence  # normal
-                        else:
-                            effective_limit = base_silence + 6  # +180ms for long speech
-
-                        if silence_count >= effective_limit:
+                    if push_to_talk:
+                        if is_speech:
+                            if not speech_started:
+                                pre_roll = list(self._ring)
+                                frames.extend(pre_roll)
+                                speech_started = True
+                                logger.info(f"[AUDIO] Speech STARTED (VAD) — pre_roll={len(pre_roll)} frames pre_roll_dur={len(pre_roll)*FRAME_DURATION_MS}ms")
+                            frames.append(raw_bytes)
+                            speech_frame_count += 1
+                            silence_count = 0
+                            # Fire early audio callback every ~300ms of speech for streaming STT captions
+                            if early_audio_callback and speech_frame_count >= 10 and (speech_frame_count - last_early_frame >= 10):
+                                last_early_frame = speech_frame_count
+                                early_wav = self._frames_to_wav(frames)
+                                logger.info(f"[AUDIO] Partial STT trigger at {speech_frame_count*FRAME_DURATION_MS}ms ({len(frames)} frames)")
+                                threading.Thread(target=early_audio_callback, args=(early_wav,), daemon=True).start()
+                        elif speech_started:
+                            frames.append(raw_bytes)
+                            silence_count += 1
+                            if silence_count >= 60:
+                                end_reason = f"silence_60frames_after_speech"
+                                logger.info(f"[AUDIO] 1.8s silence after speech, ending")
+                                break
+                        elif len(frames) >= MAX_RECORDING_FRAMES:
+                            end_reason = "max_frames_ptt"
+                            logger.warning("[AUDIO] PTT max frames reached")
                             break
+                    else:
+                        if is_speech:
+                            if not speech_started:
+                                pre_roll = list(self._ring)
+                                frames.extend(pre_roll)
+                                speech_started = True
+                                logger.info(f"[AUDIO] Speech STARTED (VAD) — pre_roll={len(pre_roll)} frames")
+                            frames.append(raw_bytes)
+                            silence_count = 0
+                            speech_frame_count += 1
+                        elif speech_started:
+                            frames.append(raw_bytes)
+                            silence_count += 1
+                            elapsed_ms = speech_frame_count * FRAME_DURATION_MS
+                            if elapsed_ms < 500:
+                                effective_limit = 4
+                            elif elapsed_ms < 2000:
+                                effective_limit = base_silence
+                            else:
+                                effective_limit = base_silence + 6
+                            if silence_count >= effective_limit:
+                                end_reason = f"silence_{effective_limit}_frames"
+                                break
 
                     if len(frames) >= MAX_RECORDING_FRAMES:
-                        logger.warning("Max recording duration reached.")
+                        end_reason = "max_frames_global"
+                        logger.warning("[AUDIO] Max recording duration reached")
                         break
 
         except Exception as e:
-            logger.error(f"Microphone error: {e}")
+            logger.error(f"[AUDIO] Microphone error: {e}")
             return None
 
+        t_record_end = time.time()
+        total_ms = len(frames) * FRAME_DURATION_MS
+        total_time = (t_record_end - t_record_start) * 1000
+        logger.info(f"[AUDIO] Recording ended: frames={len(frames)} dur={total_ms}ms wall={total_time:.0f}ms speech_frames={speech_frame_count} reason={end_reason}")
         if speech_frame_count < min_speech:
-            logger.info(f"No meaningful speech detected ({speech_frame_count} frames).")
+            logger.info(f"[AUDIO] No meaningful speech ({speech_frame_count} frames < min {min_speech})")
             return None
 
-        logger.info(f"Captured {len(frames)} frames ({len(frames)*FRAME_DURATION_MS}ms)")
+        logger.info(f"[AUDIO] Captured {len(frames)} frames ({total_ms}ms, {total_time:.0f}ms wall)")
+        # Fire one final early callback with the complete WAV for maximum transcription accuracy
+        if early_audio_callback:
+            final_wav = self._frames_to_wav(frames)
+            logger.info(f"[AUDIO] Final STT trigger with {len(frames)} frames")
+            threading.Thread(target=early_audio_callback, args=(final_wav,), daemon=True).start()
         return self._frames_to_wav(frames)
 
     def _is_speech(self, raw_pcm: bytes, noise_threshold: float = FALLBACK_RMS_THRESHOLD) -> bool:
@@ -246,9 +315,8 @@ class AudioCapture:
                 return self.webrtc_vad.is_speech(raw_pcm, SAMPLE_RATE)
             except Exception:
                 pass
-        # Stage 4: Energy-only using noise floor
-        floor = self._noise_floor or FALLBACK_RMS_THRESHOLD
-        return rms > floor
+        # Stage 4: Energy-only fallback (only reached if Silero/webrtc unavailable)
+        return rms > noise_threshold
 
     def calculate_vibe_urgency(self, wav_bytes: bytes) -> float:
         try:

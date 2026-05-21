@@ -47,26 +47,34 @@ from core.agent_manager import get_agent_manager
 from core.memory_store import get_memory
 from core.telemetry import get_telemetry, SessionMetric
 from core.overwatch import start_overwatch
+from core.event_bus import get_event_bus
 from executors.base_executor import BaseExecutor
 from core.setup_wizard import needs_setup, run_setup_wizard
 from core.vision_assistant import get_vision_assistant
+from core.skill_learner import get_skill_learner
 from ui.overlay import Overlay, State, run_overlay_in_thread
 from ui.tray import run_tray_in_thread
-from models.intent_schema import Context, IntentResult
+from models.intent_schema import Context, IntentResult, IntentType
 
-# ── Logging ──────────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
+# ── Logging (stdout for cmd, file for review) ───────────────────────────
+import sys
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO)
+for h in root_logger.handlers[:]:
+    root_logger.removeHandler(h)
+_stdout_handler = logging.StreamHandler(sys.stdout)
+_stdout_handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S"))
+root_logger.addHandler(_stdout_handler)
+_file_handler = logging.FileHandler("logs/latest_session_raw.log", mode="a", encoding="utf-8")
+_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S"))
+root_logger.addHandler(_file_handler)
 logger = logging.getLogger("orchestrator")
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("openai").setLevel(logging.WARNING)
 
 # ── Destructive intents requiring confirmation ────────────────────────────
-CONFIRM_INTENTS = {"send_message", "reply_professionally"}
+CONFIRM_INTENTS = {IntentType.SEND_MESSAGE, IntentType.REPLY_PROFESSIONALLY}
 
 # ── Wake word threshold (0.0‑1.0; lower = more sensitive, higher = fewer false triggers) ──
 WAKE_THRESHOLD = float(os.getenv("WAKE_THRESHOLD", "0.5"))
@@ -74,10 +82,10 @@ WAKE_THRESHOLD = float(os.getenv("WAKE_THRESHOLD", "0.5"))
 
 class JARVISOrchestrator:
     def __init__(self):
-        logger.info("Initializing JARVIS...")
+        logger.info("[BOOT] Initializing JARVIS...")
 
         if needs_setup():
-            logger.info("First-run detected. Launching setup wizard...")
+            logger.info("[BOOT] First-run detected. Launching setup wizard...")
             print("\n" + "=" * 65)
             print("  FIRST RUN DETECTED — Launching Setup Wizard")
             print("=" * 65 + "\n")
@@ -87,7 +95,9 @@ class JARVISOrchestrator:
         # Intent sequencer: classifies commands into tiers (reflex, research, coding, complex...)
         from core.intent_sequencer import IntentSequencer
         self.intent_sequencer = IntentSequencer()
-        logger.info("IntentSequencer loaded")
+        logger.info("[BOOT] IntentSequencer loaded")
+
+        self.overlay  = run_overlay_in_thread(wake_callback=lambda: self._on_hotkey_wake())
 
         self.audio    = AudioCapture(energy_callback=lambda e: self.overlay.set_audio_energy(e))
         self.stt      = get_stt_engine()
@@ -101,7 +111,7 @@ class JARVISOrchestrator:
         self.feedback = FeedbackStore()
         self.memory   = get_memory()
         self.telemetry = get_telemetry()
-        self.overlay  = run_overlay_in_thread(wake_callback=lambda: self._on_hotkey_wake())
+        self.learner  = get_skill_learner(self.planner, self.feedback)
 
         self._listening = False
         self._dictation_active = False
@@ -128,28 +138,56 @@ class JARVISOrchestrator:
 
         # Cinematic Startup Sequence
         def _startup_routine():
-            logger.info("Starting cinematic boot sequence...")
+            logger.info("[BOOT] Starting cinematic boot sequence...")
+            # Warm up browser CDP in background so first command is instant
+            from executors.base_executor import BaseExecutor
+            def _warm_cdp():
+                try:
+                    BaseExecutor._ensure_browser(force=True)
+                    if BaseExecutor._cdp and BaseExecutor._cdp.is_alive():
+                        logger.info("[BOOT] Browser CDP warmed up at boot")
+                        BaseExecutor._start_health_checks()
+                    else:
+                        logger.info("[BOOT] Browser will launch on first command")
+                except Exception:
+                    logger.info("[BOOT] Browser launch skipped (will start on first command)")
+            threading.Thread(target=_warm_cdp, daemon=True).start()
             # Wait for HUD WebSocket to connect
             time.sleep(2.0)
-            
+
+            # Wait for STT engine (Parakeet) to be ready
+            self.overlay.set_state(State.LOADING, "Loading Parakeet...", fullscreen=True)
+            logger.info("[BOOT] Waiting for STT engine to finish loading...")
+            for _ in range(300):
+                if self.stt.is_ready():
+                    break
+                time.sleep(0.1)
+            else:
+                logger.warning("[BOOT] STT engine failed to load in 30s — continuing anyway")
+            logger.info("[BOOT] STT engine ready")
+
             import datetime
             now = datetime.datetime.now()
             hour = now.hour
             title = os.getenv("USER_TITLE", "sir")
-            
+
             # Step 1: Quick greeting
-            logger.info("Cinematic: Greeting...")
+            logger.info("[BOOT] Cinematic: Greeting...")
             greeting = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
             
             self.overlay.set_state(State.SUCCESS, "ALL SYSTEMS NOMINAL", fullscreen=True)
-            self.tts.say(f"{greeting} {title}. JARVIS is online.")
+            try:
+                self.tts.say(f"{greeting} {title}. JARVIS is online.")
+            except Exception:
+                logger.warning("[BOOT] TTS failed during cinematic, continuing...")
             self._first_wake_done = True
             self.overlay.startup_complete = True
             
             # Shrink to corner
-            logger.info("Cinematic: Minimizing HUD...")
+            logger.info("[BOOT] Cinematic: Minimizing HUD...")
             time.sleep(0.3)
             self.overlay.set_state(State.IDLE, "SYSTEM READY", fullscreen=False)
+            logger.info("[BOOT] JARVIS fully loaded and ready for commands.")
 
         threading.Thread(target=_startup_routine, daemon=True).start()
 
@@ -170,7 +208,7 @@ class JARVISOrchestrator:
 
         # Register block handler for browser automation
         BaseExecutor.set_block_handler(self._default_block_handler)
-        BaseExecutor.start_keepalive()
+        BaseExecutor._start_health_checks()
 
         # Load plugins
         from core.plugin_manager import get_plugin_manager
@@ -291,7 +329,8 @@ class JARVISOrchestrator:
                 return
             self._listening = True
             self._abort_flag = False
-            self._last_activity = time.time() # Reset sleep timer on manual trigger
+            self._last_activity = time.time()
+            get_event_bus().emit("activity")
         threading.Thread(target=self._run_pipeline, daemon=True).start()
 
     def _on_text_hotkey(self):
@@ -311,7 +350,8 @@ class JARVISOrchestrator:
 
     def _run_pipeline_text(self, text: str):
         """Entry point for Terminal Mode (typed text)."""
-        self._last_activity = time.time() # Reset sleep timer
+        self._last_activity = time.time()
+        get_event_bus().emit("activity")
         self._abort_flag = False
         self.overlay.set_state(State.THINKING, "Collecting context...")
         ctx = self.context.collect(light=True)
@@ -338,6 +378,7 @@ class JARVISOrchestrator:
     def _dictation_mode(self):
         """Continuous dictation loop: speak → transcribe → type into active app."""
         self._last_activity = time.time()
+        get_event_bus().emit("activity")
         self.overlay.set_state(State.LISTENING, "Dictation mode — speak")
         self.tts.say("Dictation mode activated.")
         ctx = self.context.collect(light=True)
@@ -350,7 +391,7 @@ class JARVISOrchestrator:
                 self.overlay.set_state(State.LISTENING, "Dictation mode — speak")
                 continue
 
-            result = self.stt.transcribe(wav_bytes, on_segment=lambda seg: self.overlay.set_state(State.LISTENING, f"Hearing: {seg[:60]}"))
+            result = self.stt.transcribe(wav_bytes, on_segment=lambda seg: self.overlay.send_caption(seg, is_final=False))
             if not result:
                 self.overlay.set_state(State.LISTENING, "Dictation mode — speak")
                 continue
@@ -367,7 +408,7 @@ class JARVISOrchestrator:
 
             self.overlay.set_state(State.EXECUTING, f"Typing: {text[:50]}")
             step = IntentResult(
-                intent="pc_action",
+                intent=IntentType.PC_ACTION,
                 app="pc",
                 target=text,
                 data={"operation": "type", "text": text},
@@ -381,16 +422,19 @@ class JARVISOrchestrator:
                 self.overlay.set_state(State.ERROR, f"Type failed: {msg[:30]}")
             time.sleep(0.3)
             self._last_activity = time.time()
+            get_event_bus().emit("activity")
 
         with self._lock:
             self._dictation_active = False
             self._listening = False
+        self.overlay.send_caption("", is_final=True)
         self.overlay.set_state(State.IDLE)
 
     def _run_pipeline(self):
         t_start = time.time()
         self._abort_flag = False
         self.overlay.set_state(State.THINKING, "Collecting context...", fullscreen=False)
+        logger.info(f"[PIPE] ── Pipeline START (mode=PTT) ──")
         try:
             # ── 1. Capture audio with predictive context ───────────────────
             self.overlay.set_state(State.LISTENING)
@@ -399,32 +443,84 @@ class JARVISOrchestrator:
             # This captures the DOM and URL while the user is still speaking.
             ctx_future = self._pipeline_pool.submit(self.context.collect, light=True)
 
-            wav_bytes = self.audio.record_until_silence(push_to_talk=True)
+            # Early STT: periodic transcription on partial audio for live captions
+            early_stt_result = []
+            early_stt_event = threading.Event()
+            def _early_stt(partial_wav):
+                r = self.stt.transcribe(partial_wav)
+                if r and r.text:
+                    early_stt_result.append(r)
+                    early_stt_event.set()
+                    text_for_log = r.text
+                    logger.info(f"[PIPE] Partial STT: '{text_for_log}' (conf={r.confidence:.2f})")
+                    # Send live caption to HUD
+                    self.overlay.send_caption(text_for_log, is_final=False)
+                    try:
+                        with open("logs/latest_timing.log", "a") as _tf:
+                            _tf.write(f"  EARLY_RESULT text='{text_for_log}' conf={r.confidence:.3f} low_conf={r.low_confidence}\n")
+                            _tf.flush(); import os; os.fsync(_tf.fileno())
+                    except Exception:
+                        pass
+
+            wav_bytes = self.audio.record_until_silence(push_to_talk=True, early_audio_callback=_early_stt)
+            t_audio = time.time()
             if self._abort_flag: 
+                logger.info(f"[PIPE] Aborted during capture ({(t_audio - t_start)*1000:.0f}ms)")
                 self.overlay.set_state(State.IDLE, "Aborted")
                 return
             if not wav_bytes:
+                t_abort = time.time()
+                logger.error(f"[PIPE] No speech detected ({(t_abort - t_start)*1000:.0f}ms)")
                 self.overlay.set_state(State.ERROR, "No speech detected")
                 time.sleep(0.5)
                 self.overlay.set_state(State.IDLE)
                 return
 
-            t_audio = time.time()
-            logger.info(f"Audio captured in {t_audio - t_start:.2f}s")
+            logger.info(f"[PIPE] Audio captured in {t_audio - t_start:.2f}s")
 
             # ── 2. FIRE STT IMMEDIATELY (doesn't depend on context) ──
             if self._abort_flag: return
             self.overlay.set_state(State.THINKING, "Processing...")
 
-            stt_future = self._pipeline_pool.submit(self.stt.transcribe, wav_bytes)
+            # Speculative CDP warm during STT
+            threading.Thread(target=BaseExecutor._ensure_browser, kwargs={"force": False}, daemon=True).start()
 
-            # Wait for STT (context collection finishes independently)
-            stt_result = stt_future.result(timeout=300)
+            # Check if early STT already finished (speech was very short)
+            # Wait 1s for background early callback thread (whisper inference takes 1-2s)
+            _t_early_wait = time.time()
+            early_stt_event.wait(timeout=1.0)
+            # Use the LAST early result (most audio = most accurate)
+            use_early = early_stt_result and early_stt_result[-1].text.strip()
+            _t_early_done = time.time()
+
+            def _on_stt_segment(seg_text: str):
+                logger.debug(f"[PIPE] STT segment: '{seg_text}'")
+                self.overlay.set_state(State.THINKING, f"Heard: {seg_text}")
+
+            if use_early:
+                stt_result = early_stt_result[-1]  # last = most audio = most accurate
+                _t_before_send = time.time()
+                self.overlay.send_caption("", is_final=True)
+            else:
+                # Call transcribe DIRECTLY (pipeline thread is already a thread, no pool needed)
+                stt_result = self.stt.transcribe(wav_bytes, _on_stt_segment)
+                _t_before_send = time.time()
+                self.overlay.send_caption("", is_final=True)
+            _t_stt_done = time.time()
+            _send_time = _t_stt_done - _t_before_send
+            _transcribe_time = _t_stt_done - _t_early_done - _send_time if not use_early else 0.0
+            # Write STT path timing to file with fsync (survives process kill)
+            _stt_timing = f"  STT_PATH use_early={use_early!r} wait={_t_early_done-_t_early_wait:.3f}s total={_t_stt_done-_t_early_wait:.3f}s transcribe={_transcribe_time:.3f}s send={_send_time:.3f}s results={len(early_stt_result)}\n"
+            try:
+                with open("logs/latest_timing.log", "a") as _tf:
+                    _tf.write(_stt_timing); _tf.flush(); import os; os.fsync(_tf.fileno())
+            except Exception:
+                pass
             if self._abort_flag: return
 
             t_parallel = time.time()
             if not stt_result:
-                logger.info(f"STT returned no text in {t_parallel - t_audio:.2f}s")
+                logger.info(f"[PIPE] STT returned no text in {t_parallel - t_audio:.2f}s, retrying...")
                 self.overlay.set_state(State.ERROR, "No speech detected")
                 self.tts.say("I didn't catch that. Could you repeat it?")
                 time.sleep(0.3)
@@ -435,14 +531,13 @@ class JARVISOrchestrator:
                     self.overlay.set_state(State.IDLE)
                     return
 
-            # Get context (it's been collecting in parallel this whole time)
+            text = stt_result.text
+            logger.info(f"[PIPE] STT ready in {t_parallel - t_audio:.2f}s → '{text}' (conf={stt_result.confidence:.2f})")
+
             ctx = ctx_future.result(timeout=300)
             t_context = time.time()
+            logger.info(f"[PIPE] Context ready in {t_context - t_start:.2f}s (waited {t_context - t_parallel:.2f}s after STT)")
 
-            text = stt_result.text
-            logger.info(f"STT ready in {t_parallel - t_audio:.2f}s → '{text}'")
-
-            logger.info("Context ready in %.2fs (waited %.2fs after STT)", t_context - t_start, t_context - t_parallel)
             lower_text = text.lower().strip()
             if lower_text in ("start dictation", "begin dictation", "dictation mode"):
                 self._dictation_mode()
@@ -455,22 +550,72 @@ class JARVISOrchestrator:
 
             if stt_result.low_confidence:
                 low_words = ", ".join(w["word"] for w in stt_result.low_conf_words[:5])
-                logger.warning(f"Low confidence words: {low_words}")
-                self.overlay.set_state(State.LISTENING, f"Did you mean: {text}?")
-                time.sleep(0.5)
+                logger.warning(f"[GUARD] Low confidence words: {low_words}")
+                import re as _re
+                clean_match = _re.sub(r"[^\w\s']", "", text)
+                reflex_match = False
+                try:
+                    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+                    _guard_exec = ThreadPoolExecutor(1)
+                    _fut = _guard_exec.submit(self.planner.can_fast_plan, clean_match)
+                    try:
+                        reflex_match = _fut.result(timeout=3)
+                    except TimeoutError:
+                        logger.warning("[GUARD] can_fast_plan timed out after 3s")
+                        _fut.cancel()
+                    _guard_exec.shutdown(wait=False)
+                except Exception:
+                    pass
+                logger.info(f"[GUARD] PTT mode — text='{text}' clean='{clean_match}' reflex={reflex_match}")
+                # PTT mode: user deliberately pressed a key — DO NOT silently drop
+                if not reflex_match:
+                    logger.info(f"[GUARD] Low confidence but PTT mode — executing anyway (text='{clean_match}')")
             
             t_plan_start = time.time()
+            # Log pre-execution timing immediately (before _execute_text which might hang)
+            _pre_msg = (f"[PIPE] Pre-exec timing: capture={t_audio-t_start:.2f}s "
+                        f"stt={t_parallel-t_audio:.2f}s "
+                        f"context={t_context-t_parallel:.2f}s "
+                        f"text='{text}'")
+            logger.info(_pre_msg)
+            _file_handler.flush()
+            # Direct file write so timing is never lost
+            try:
+                with open("logs/latest_timing.log", "a") as _tf:
+                    _tf.write(f"{time.strftime('%H:%M:%S')} PRE-EXEC capture={t_audio-t_start:.2f}s stt={t_parallel-t_audio:.2f}s ctx={t_context-t_parallel:.2f}s text='{text}'\n")
+                    _tf.flush()
+                    import os; os.fsync(_tf.fileno())
+            except Exception as _tfe:
+                logger.warning(f"Timing write failed: {_tfe}")
             try:
                 success = self._execute_text(text, ctx)
                 t_end = time.time()
                 logger.info(
-                    "Pipeline timing: capture=%.2fs stt=%.2fs context_wait=%.2fs execute=%.2fs total=%.2fs",
+                    "[PIPE] Timing: capture=%.2fs stt=%.2fs context_parallel=%.2fs execute=%.2fs total=%.2fs raw_text='%s'",
                     t_audio - t_start,
                     t_parallel - t_audio,
                     t_context - t_parallel,
                     t_end - t_plan_start,
                     t_end - t_start,
+                    text,
                 )
+                _file_handler.flush()
+                # Also write timing to a separate file
+                try:
+                    with open("logs/latest_timing.log", "a") as _tf:
+                        _tf.write(
+                            f"{time.strftime('%H:%M:%S')} POST-EXEC capture={t_audio-t_start:.2f}s "
+                            f"stt={t_parallel-t_audio:.2f}s "
+                            f"execute={t_end-t_plan_start:.2f}s "
+                            f"total={t_end-t_start:.2f}s "
+                            f"text='{text}'\n"
+                        )
+                        _tf.flush()
+                        import os; os.fsync(_tf.fileno())
+                except Exception:
+                    pass
+                status = "✅" if success else "❌"
+                logger.info("── %s %s (%.1fs) ──", status, text, t_end - t_start)
                 
                 metric = SessionMetric(
                     timestamp=t_start, command=text,
@@ -487,11 +632,13 @@ class JARVISOrchestrator:
                 self.tts.say("Task aborted.")
         
         except Exception as e:
-            logger.error(f"Pipeline error: {e}")
+            t_err = time.time()
+            logger.error(f"[PIPE] Pipeline error at {t_err - t_start:.2f}s: {e}")
             self.overlay.set_state(State.ERROR, "System Error")
             time.sleep(1.5)
             self.overlay.set_state(State.IDLE)
         finally:
+            logger.info(f"[PIPE] ── Pipeline END ({(time.time()-t_start)*1000:.0f}ms total) ──")
             with self._lock:
                 self._listening = False
 
@@ -530,6 +677,7 @@ class JARVISOrchestrator:
         except AttributeError:
             pass
         is_reflex = self.planner.can_fast_plan(text)
+        logger.info(f"[PLAN] _execute_single text='{text}' is_reflex={is_reflex}")
         from core.brain_router import detect_task_type
         task_type = detect_task_type(text)
         
@@ -538,7 +686,7 @@ class JARVISOrchestrator:
         if not taught and not is_reflex and task_type == "general" and not any(k in lower_text for k in ["teach me", "teach jarvis", "save this agent", "switch to", "load", "?"]):
             from executors.pc_executor import PCExecutor
             from core.planner import IntentResult
-            intent = IntentResult(intent="pc_action", target=text,
+            intent = IntentResult(intent=IntentType.PC_ACTION, target=text,
                                   data={"operation": "type", "text": text, "safety_level": "safe"},
                                   confidence=0.9, raw_text=text)
             success, msg = PCExecutor().execute(intent, ctx)
@@ -548,141 +696,67 @@ class JARVISOrchestrator:
                 self.overlay.set_state(State.ERROR, f"Type failed: {msg[:30]}")
             return
 
+        t_plan_start = time.time()
         step_num = 0
         overall_success = True
+        from core.workflow_graph import WorkflowGraph, WorkflowNode
+
+        # Collect steps from planner into a graph
+        graph = WorkflowGraph()
         for step in self.planner.plan(text, ctx):
+            if step_num == 0:
+                logger.info(f"Plan ready in {time.time() - t_plan_start:.3f}s → {step.intent}")
             if self._abort_flag: 
                 self.overlay.set_state(State.IDLE, "Aborted")
                 self.tts.say("Task aborted.")
-                break
+                return False
+            sid = step.step_id or f"step_{step_num}"
+            graph.add_node(WorkflowNode(
+                step_id=sid, intent=step,
+                depends_on=list(step.depends_on) or ([f"step_{step_num - 1}"] if step_num > 0 else []),
+                on_failure=step.on_failure,
+                parallel_group=step.parallel_group,
+            ))
             step_num += 1
 
-            if step.intent == "dictation_mode":
-                if step.data.get("operation") == "start":
-                    self._dictation_mode()
-                return
+        if step_num == 0:
+            return False
 
-            if step.intent == "unknown" or step.confidence < 0.5:
-                self.feedback.log(step, False, "Unknown intent", context=ctx)
-                if step_num == 1:
-                    self._offer_teach_options(text)
-                    return
-                
-                self.overlay.set_state(State.ERROR, f"Step {step_num}: couldn't understand")
-                self.tts.say("I didn't quite catch that.")
-                time.sleep(0.4)
-                continue
-
-
-            # --- ⏰ INTERCEPT: Reminders ---
-            if step.intent == "reminder":
-                text = step.data.get("text", "")
-                delay = step.data.get("delay_seconds", 60)
-                try:
-                    self.feedback.set_reminder(text, delay)
-                except AttributeError:
-                    pass
-                display = f"{delay//60}m" if delay < 3600 else f"{delay//3600}h"
-                self.overlay.set_state(State.SUCCESS, f"Reminder set for {display}")
-                self.tts.say(f"I'll remind you in {display}.")
-                self.feedback.log(step, True, f"Reminder set for {display}s", context=ctx)
-                overall_success = True
-                continue
-
-            # --- 🛑 INTERCEPT: Decision Prompts (Brain Routing / Visibility) ---
-            if step.data.get("mode") == "decision_prompt":
-                self._handle_decision_flow(step, text, ctx)
-                return
-
-            needs_confirm = (
-                step.data.get("requires_confirmation")
-                or step.data.get("safety_level") == "confirm"
-                or (step.intent in CONFIRM_INTENTS and not step.data.get("draft_only"))
-            )
-            if needs_confirm:
-                if not self._get_confirmation(step):
+        # Execute graph: ready nodes in dependency order
+        while graph.has_pending_nodes():
+            ready = graph.get_ready_nodes()
+            if not ready:
+                if not graph.all_terminal():
+                    logger.error("Graph deadlock — pending nodes have unmet deps")
                     overall_success = False
-                    self.overlay.set_state(State.IDLE, "Cancelled")
-                    self.tts.say("Cancelled.")
-                    break
-
-            # Execute step
-            self.overlay.set_state(State.EXECUTING, f"Step {step_num}: {step.intent}")
-            
-            # --- 📸 SPECIAL HANDLING: Vision / Describe Screen ---
-            if step.intent == "describe_screen":
-                self.tts.say("Let me take a look.")
-                screenshot_path = BaseExecutor.capture_full_screenshot()
-                query = step.data.get("query", "Describe what is on the screen.")
-                description = self.vision.analyze_screenshot(screenshot_path, query)
-                
-                def _on_spk(): self.overlay.set_state(State.SPEAKING, "I've analyzed the screen.")
-                def _on_end(): 
-                    if self.overlay.current_state == State.SPEAKING:
-                        self.overlay.set_state(State.SUCCESS, "Analysis complete.")
-                self.tts.say(description, on_start=_on_spk, on_end=_on_end)
-                success, result_msg = True, description
-            # --- 🌞 SPECIAL: Wake Word / Morning Routine ---
-            if step.intent == "chat" and step.data.get("topic") == "wake_routine":
-                self._handle_wake_routine(ctx)
-                return
-
-            else:
-                def _on_spk(): self.overlay.set_state(State.SPEAKING, f"Executing {step.intent}")
-                def _on_end(): 
-                    if self.overlay.current_state == State.SPEAKING:
-                        self.overlay.set_state(State.EXECUTING, f"Running {step.intent}...")
-                self.tts.say(f"Executing {step.intent}", on_start=_on_spk, on_end=_on_end)
-                # Simple native CDP check
-                dom_before = {}
-                if step.intent in ("browser_action", "open_app", "summarize", "send_message", "create_task"):
-                    try:
-                        dom_before = BaseExecutor.observe_active_page()
-                    except Exception:
-                        dom_before = {}
-                success, result_msg = self.router.route(step, ctx)
-            blocked, reason = BaseExecutor.check_for_block()
-            if blocked:
-                allowed = self._request_permission(reason)
-                if not allowed:
-                    overall_success = False
-                    def _on_spk(): self.overlay.set_state(State.SPEAKING, "Permission denied")
-                    def _on_end(): 
-                        if self.overlay.current_state == State.SPEAKING:
-                            self.overlay.set_state(State.ERROR, "Permission denied")
-                    self.tts.say("Permission denied. I stopped the task.", on_start=_on_spk, on_end=_on_end)
-                    break
-                result_msg = f"Permission handled: {reason}"
-
-            t_step = time.time()
-            logger.info(f"Step {step_num} done: {result_msg}")
-            dom_after = {}
-            if step.intent in ("browser_action", "open_app", "summarize", "send_message", "create_task"):
-                try:
-                    dom_after = BaseExecutor.observe_active_page()
-                except Exception:
-                    dom_after = {}
-            session_id = self.feedback.log(
-                step,
-                success and not blocked,
-                result_msg,
-                context=ctx,
-                dom_before=dom_before,
-                dom_after=dom_after,
-            )
-            self.feedback.log_ui_action_events(session_id, BaseExecutor.consume_action_events())
-            self.feedback.log_page_snapshot(session_id, dom_after)
-
-            if not success:
-                overall_success = False
-                self.overlay.set_state(State.ERROR, f"Step {step_num} failed.")
-                self._offer_teach_mode(text, result_msg)
                 break
-            elif "Locked the PC" in result_msg:
-                break  # PC locked — skip HUD/TTS
-            else:
-                self.overlay.set_state(State.SUCCESS, result_msg[:60])
-                time.sleep(0.15)
+
+            for node in ready:
+                step_num = sum(1 for n in graph.nodes.values() if n.status != "pending") + 1
+                success, result_msg, stop = self._execute_one_step(node.intent, ctx, step_num, text)
+
+                if stop:
+                    overall_success = False
+                    break
+
+                graph.mark_completed(node.step_id, success)
+                if not success:
+                    if node.on_failure == "skip":
+                        logger.info(f"Step {step_num} failed → skipping rest (on_failure=skip)")
+                    else:
+                        overall_success = False
+                        self.overlay.set_state(State.ERROR, f"Step {step_num} failed.")
+                        self._offer_teach_mode(text, result_msg)
+                        graph.mark_aborted()
+                        break
+                elif "Locked the PC" in result_msg:
+                    break
+                else:
+                    self.overlay.set_state(State.SUCCESS, result_msg[:60])
+                    time.sleep(0.15)
+
+            if overall_success is False:
+                break
 
         if "Locked the PC" in result_msg:
             return True
@@ -697,9 +771,173 @@ class JARVISOrchestrator:
         # ── 5. Log to session history ────────────────────────────────
         self._record_history(text, overall_success)
 
+        # ── 6. Check for learnable patterns ──────────────────────────
+        if overall_success:
+            self._check_learnable_patterns()
+
         self.overlay.set_state(State.IDLE)
         self._last_activity = time.time()
+        get_event_bus().emit("activity")
         return overall_success
+
+    def _execute_one_step(self, step: IntentResult, ctx: Context, step_num: int, original_text: str = "") -> tuple[bool, str, bool]:
+        """Execute a single step. Returns (success, result_msg, should_stop)."""
+        if self._abort_flag: 
+            self.overlay.set_state(State.IDLE, "Aborted")
+            self.tts.say("Task aborted.")
+            return False, "Aborted", True
+
+        if step.intent == IntentType.DICTATION_MODE:
+            if step.data.get("operation") == "start":
+                self._dictation_mode()
+            return True, "", True
+
+        if step.intent == IntentType.UNKNOWN or step.confidence < 0.5:
+            self.feedback.log(step, False, "Unknown intent", context=ctx)
+            if step_num == 1:
+                self._offer_teach_options(step.raw_text)
+                return False, "Unknown intent", True
+            self.overlay.set_state(State.ERROR, f"Step {step_num}: couldn't understand")
+            self.tts.say("I didn't quite catch that.")
+            time.sleep(0.4)
+            return True, "Unknown (skipped)", True
+
+        if step.intent == IntentType.REMINDER:
+            text = step.data.get("text", "")
+            delay = step.data.get("delay_seconds", 60)
+            try:
+                self.feedback.set_reminder(text, delay)
+            except AttributeError:
+                pass
+            display = f"{delay//60}m" if delay < 3600 else f"{delay//3600}h"
+            self.overlay.set_state(State.SUCCESS, f"Reminder set for {display}")
+            self.tts.say(f"I'll remind you in {display}.")
+            self.feedback.log(step, True, f"Reminder set for {display}s", context=ctx)
+            return True, f"Reminder set for {display}s", False
+
+        if step.data.get("mode") == "decision_prompt":
+            self._handle_decision_flow(step, step.raw_text, ctx)
+            return True, "", True
+
+        needs_confirm = (
+            step.data.get("requires_confirmation")
+            or step.data.get("safety_level") == "confirm"
+            or (step.intent in CONFIRM_INTENTS and not step.data.get("draft_only"))
+        )
+        if needs_confirm:
+            if not self._get_confirmation(step):
+                self.overlay.set_state(State.IDLE, "Cancelled")
+                self.tts.say("Cancelled.")
+                return False, "Cancelled", True
+
+        self.overlay.set_state(State.EXECUTING, f"Step {step_num}: {step.intent}")
+
+        if step.intent == IntentType.DESCRIBE_SCREEN:
+            self.tts.say("Let me take a look.")
+            screenshot_path = BaseExecutor.capture_full_screenshot()
+            query = step.data.get("query", "Describe what is on the screen.")
+            description = self.vision.analyze_screenshot(screenshot_path, query)
+            def _on_spk(): self.overlay.set_state(State.SPEAKING, "I've analyzed the screen.")
+            def _on_end(): 
+                if self.overlay.current_state == State.SPEAKING:
+                    self.overlay.set_state(State.SUCCESS, "Analysis complete.")
+            self.tts.say(description, on_start=_on_spk, on_end=_on_end)
+            success, result_msg = True, description
+            self.feedback.log(step, True, result_msg, context=ctx)
+            return success, result_msg, False
+
+        if step.intent == IntentType.CHAT and step.data.get("topic") == "wake_routine":
+            self._handle_wake_routine(ctx)
+            return True, "", True
+
+        self.overlay.set_state(State.EXECUTING, f"Running {step.intent}...")
+
+        t_route_init = time.time()
+        _post_exec_tts_msg = None
+        dom_before = {}
+        if step.intent in (IntentType.BROWSER_ACTION, IntentType.OPEN_APP, IntentType.SUMMARIZE, IntentType.SEND_MESSAGE, IntentType.CREATE_TASK):
+            try:
+                dom_before = BaseExecutor.observe_active_page()
+            except Exception:
+                dom_before = {}
+
+        t_dom_before = time.time()
+        dom_before_time = t_dom_before - t_route_init
+
+        t_route = time.time()
+        needs_verify = step.requires_verification and (
+            step.intent == IntentType.PC_ACTION
+            or step.intent in (IntentType.BROWSER_ACTION, IntentType.OPEN_APP)
+        )
+        if needs_verify:
+            from core.verifier import verify_and_retry
+            success, result_msg = verify_and_retry(
+                step,
+                lambda s: self.router.route(s, ctx),
+                max_retries=1,
+            )
+        else:
+            success, result_msg = self.router.route(step, ctx)
+        t_route_end = time.time()
+        route_time = t_route_end - t_route
+
+        t_before_block = time.time()
+        blocked, reason = BaseExecutor.check_for_block()
+        if blocked:
+            allowed = self._request_permission(reason)
+            if not allowed:
+                def _on_spk(): self.overlay.set_state(State.SPEAKING, "Permission denied")
+                def _on_end(): 
+                    if self.overlay.current_state == State.SPEAKING:
+                        self.overlay.set_state(State.ERROR, "Permission denied")
+                self.tts.say("Permission denied. I stopped the task.", on_start=_on_spk, on_end=_on_end)
+                return False, "Permission denied", True
+            result_msg = f"Permission handled: {reason}"
+        t_after_block = time.time()
+        block_time = t_after_block - t_before_block
+
+        # Speak result synced with execution (after route completes)
+        if success and not blocked and step.intent not in (IntentType.CHAT, IntentType.CHAT_REFLEX, IntentType.SUMMARIZE):
+            _post_exec_tts_msg = result_msg[:80]
+
+        t_step = time.time()
+        logger.info(f"Step {step_num} done: {result_msg}")
+        dom_after = {}
+        if step.intent in (IntentType.BROWSER_ACTION, IntentType.OPEN_APP, IntentType.SUMMARIZE, IntentType.SEND_MESSAGE, IntentType.CREATE_TASK):
+            try:
+                dom_after = BaseExecutor.observe_active_page()
+            except Exception:
+                dom_after = {}
+        t_after_dom = time.time()
+        dom_after_time = t_after_dom - t_step
+
+        # Speak after-logging — TTS plays as the result is visible
+        if _post_exec_tts_msg:
+            def _on_spk(msg=_post_exec_tts_msg): self.overlay.set_state(State.SPEAKING, msg)
+            def _on_end():
+                if self.overlay.current_state == State.SPEAKING:
+                    self.overlay.set_state(State.IDLE, "Ready")
+            self.tts.say(_post_exec_tts_msg, on_start=_on_spk, on_end=_on_end)
+
+        session_id = self.feedback.log(
+            step, success and not blocked, result_msg,
+            context=ctx, dom_before=dom_before, dom_after=dom_after,
+        )
+        self.feedback.log_ui_action_events(session_id, BaseExecutor.consume_action_events())
+        self.feedback.log_page_snapshot(session_id, dom_after)
+
+        self.learner.record(step.raw_text or original_text, step.intent,
+                            step.data or {}, success, result_msg)
+
+        # Write execute micro-timing to log
+        _exec_timing = f"  EXEC_TIME step={step_num} intent={step.intent} dom_before={dom_before_time:.3f}s route={route_time:.3f}s block={block_time:.3f}s dom_after={dom_after_time:.3f}s\n"
+        try:
+            with open("logs/latest_timing.log", "a") as _tf:
+                _tf.write(_exec_timing); _tf.flush(); import os; os.fsync(_tf.fileno())
+        except Exception:
+            pass
+
+        return success, result_msg, False
 
     def _handle_wake_routine(self, ctx: Context):
         """Perform the premium morning briefing routine or a simple wake up."""
@@ -739,26 +977,48 @@ class JARVISOrchestrator:
         
         self.overlay.set_state(State.LISTENING, "What's on your mind?", fullscreen=True)
         self._last_activity = time.time()
+        get_event_bus().emit("activity")
 
     def _start_sleep_timer(self):
-        """Background thread that puts JARVIS to sleep after 60s of inactivity."""
-        self._last_activity = time.time()
-        
+        """Event-driven sleep timer. Fires on inactivity timeout. No polling."""
         timeout = int(os.getenv("SLEEP_TIMEOUT_SECONDS", "60"))
-        def _checker():
-            logger.info(f"Sleep timer thread started ({timeout}s threshold).")
-            while not self._abort_flag:
-                time.sleep(5)
-                idle_time = time.time() - self._last_activity
-                
-                # Check if we should sleep
-                if idle_time > timeout:
-                    current_detail = str(self.overlay.detail or "")
-                    if "Zzz" not in current_detail:
-                        logger.info(f"Inactivity detected ({idle_time:.1f}s). JARVIS going to sleep.")
-                        self.overlay.set_state(State.IDLE, "Zzz...")
-                
-        threading.Thread(target=_checker, daemon=True).start()
+        self._idle_timer: threading.Timer | None = None
+        self._warm_timer: threading.Timer | None = None
+
+        def _show_sleep():
+            current_detail = str(self.overlay.detail or "")
+            if "Zzz" not in current_detail:
+                logger.info(f"Inactivity detected. JARVIS going to sleep.")
+                self.overlay.set_state(State.IDLE, "Zzz...")
+
+        def _reset_idle():
+            if self._idle_timer:
+                self._idle_timer.cancel()
+            if self._abort_flag:
+                return
+            self._idle_timer = threading.Timer(timeout, _show_sleep)
+            self._idle_timer.daemon = True
+            self._idle_timer.start()
+
+        def _warm_whisper():
+            try:
+                import numpy as np
+                model = self.stt._get_tiny()
+                if model:
+                    silence = np.zeros(1600, dtype=np.float32)
+                    list(model.transcribe(silence, language="en", beam_size=1))
+            except Exception:
+                pass
+            if not self._abort_flag:
+                self._warm_timer = threading.Timer(30, _warm_whisper)
+                self._warm_timer.daemon = True
+                self._warm_timer.start()
+
+        bus = get_event_bus()
+        bus.on("activity", lambda **kw: _reset_idle())
+        _reset_idle()
+        _warm_whisper()
+        logger.info(f"Sleep timer initialized ({timeout}s threshold).")
 
     def _handle_decision_flow(self, step: IntentResult, original_text: str, ctx: Context):
         """Handles multi-stage prompts for brain choice and browser visibility."""
@@ -893,7 +1153,7 @@ class JARVISOrchestrator:
         
         # We use the router to replay, but we don't save yet
         replay_step = IntentResult(
-            intent="taught_workflow",
+            intent=IntentType.TAUGHT_WORKFLOW,
             app="browser",
             target=trigger,
             data={"steps": steps},
@@ -931,37 +1191,32 @@ class JARVISOrchestrator:
             "When you are finished, press Enter in this window.",
             wait=True,
         )
-        stop_event = threading.Event()
         try:
             BaseExecutor.start_teach_capture()
         except Exception as e:
             logger.error(f"Manual capture start failed: {e}")
             return []
 
-        def _poll():
-            while not stop_event.is_set():
-                try:
-                    BaseExecutor.poll_teach_capture()
-                    # Broadcast latest captured step to HUD
-                    events = getattr(BaseExecutor, '_teach_events', [])
-                    if events:
-                        last = events[-1]
-                        action = last.get("type", "?")
-                        target = last.get("label") or last.get("url") or last.get("key") or last.get("selector", "")
-                        self.overlay.send_teach_step(len(events), 0, action, target)
-                except Exception as e:
-                    logger.debug("Teach capture poll failed: %s", e)
-                time.sleep(0.5)
+        # Push HUD updates on teach events (event-driven, no polling)
+        last_hud_count = 0
+        def _on_teach_event(**kw):
+            nonlocal last_hud_count
+            events = getattr(BaseExecutor, '_teach_events', [])
+            if len(events) > last_hud_count:
+                last_hud_count = len(events)
+                last = events[-1]
+                action = last.get("type", "?")
+                target = last.get("label") or last.get("url") or last.get("key") or last.get("selector", "")
+                self.overlay.send_teach_step(len(events), 0, action, target)
 
-        poller = threading.Thread(target=_poll, daemon=True)
-        poller.start()
+        bus = get_event_bus()
+        bus.on("teach_event", _on_teach_event)
         try:
             input("\n[TEACH MODE]: Complete task in browser, then press ENTER here...")
         except (EOFError, KeyboardInterrupt):
             pass
         finally:
-            stop_event.set()
-            poller.join(timeout=1.0)
+            bus.off("teach_event", _on_teach_event)
 
         steps = BaseExecutor.stop_teach_capture()
         return [s for s in steps if s.get("type") in ("navigate", "click", "fill", "press")]
@@ -972,7 +1227,7 @@ class JARVISOrchestrator:
         try:
             BaseExecutor.start_teach_capture()
             step = IntentResult(
-                intent="browser_action",
+                intent=IntentType.BROWSER_ACTION,
                 app="browser",
                 target="",
                 data={"goal": source_command, "action": "auto", "max_steps": 10},
@@ -1079,6 +1334,15 @@ class JARVISOrchestrator:
         except (EOFError, KeyboardInterrupt):
             return False
 
+    # ── Skill learning ───────────────────────────────────────────────────
+
+    def _check_learnable_patterns(self):
+        """Check if recent commands form a learnable pattern."""
+        suggestion = self.learner.check_for_pattern()
+        if suggestion:
+            logger.info(f"Skill suggestion: repeatable pattern in {suggestion.get('app')}")
+            # Store suggestion for next idle cycle or teach-mode prompt
+
     # ── Hotkey listener ───────────────────────────────────────────────────
 
     def run(self):
@@ -1138,7 +1402,9 @@ class JARVISOrchestrator:
                 if not is_pause_release and hasattr(key, 'vk') and key.vk == 19:
                     is_pause_release = True
                 if is_pause_release:
-                    logger.info(f"PTT released ({key}). Stopping recording...")
+                    logger.info(f"[PIPE] Shift released, speculative CDP warm...")
+                    # Speculative: warm CDP while audio stops and STT starts
+                    threading.Thread(target=BaseExecutor._ensure_browser, kwargs={"force": False}, daemon=True).start()
                     self.audio.stop()
 
         logger.info("Hotkeys: Hold Pause/Break (or Shift) = voice | Ctrl+Shift+Space = text")

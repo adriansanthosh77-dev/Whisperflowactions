@@ -34,6 +34,10 @@ MAX_DOM_ELEMENTS = 40
 BROWSER_PROFILE_DIR = Path("data/browser_profile/jarvis_profile")
 BROWSER_PREWARM = os.getenv("BROWSER_PREWARM", "true").strip().lower() not in ("0", "false", "no")
 BROWSER_KEEP_WARM = os.getenv("BROWSER_KEEP_WARM", "true").strip().lower() not in ("0", "false", "no")
+SIDECAR_PIDS_DIR = Path("data/sidecar-pids")
+BROWSER_BOOT_TIMEOUT = 15  # max seconds to wait for browser to start
+HEALTH_CHECK_INTERVAL = 5  # seconds between CDP health checks
+KEEPALIVE_INTERVAL = 30    # seconds between CDP keepalive pings
 BROWSER_START_MINIMIZED = os.getenv("BROWSER_START_MINIMIZED", "true").strip().lower() not in ("0", "false", "no")
 
 class CDPClient:
@@ -43,6 +47,10 @@ class CDPClient:
         self.ws_url = None
         self._msg_id = 0
         self._ws = None
+        self._event_ws = None
+        self._event_listeners: dict[str, list] = {}
+        self._event_stopped = False
+        self._event_thread: threading.Thread | None = None
         self.lock = threading.Lock()
 
     def is_alive(self) -> bool:
@@ -76,6 +84,7 @@ class CDPClient:
                     
                     if self._ws: self.close()
                     self._ws = ws_client.connect(self.ws_url, close_timeout=2)
+                    self._connect_event_ws(ws_client)
                     return True
                 
                 # 2. No pages? Try browser target
@@ -86,10 +95,10 @@ class CDPClient:
                     logger.info("Connecting to browser target...")
                     if self._ws: self.close()
                     self._ws = ws_client.connect(self.ws_url, close_timeout=2)
+                    self._connect_event_ws(ws_client)
                     
                     # Create a page and loop to connect to it
                     logger.info("No active pages found. Creating new target...")
-                    # Send direct to avoid recursion with self.send()
                     payload = {"id": 999, "method": "Target.createTarget", "params": {"url": "about:blank"}}
                     self._ws.send(json.dumps(payload))
                     time.sleep(1.0)
@@ -109,6 +118,50 @@ class CDPClient:
                 if current_depth >= max_depth: return False
                 time.sleep(0.5) # Reduced sleep
         return False
+
+    def _connect_event_ws(self, ws_client):
+        """Open a second WS connection for CDP event monitoring."""
+        try:
+            self._event_ws = ws_client.connect(self.ws_url, close_timeout=2)
+            self._event_stopped = False
+            self._start_event_monitor()
+        except Exception as e:
+            logger.warning(f"Event WS connection failed: {e}")
+            self._event_ws = None
+
+    def _start_event_monitor(self):
+        """Daemon thread reading CDP events from the second WS connection."""
+        def _run():
+            while not self._event_stopped and self._event_ws:
+                try:
+                    raw = self._event_ws.recv(timeout=1.0)
+                    msg = json.loads(raw)
+                    if "method" in msg:
+                        method = msg["method"]
+                        listeners = list(self._event_listeners.get(method, []))
+                        for cb in listeners:
+                            try:
+                                cb(msg.get("params", {}))
+                            except Exception:
+                                pass
+                except TimeoutError:
+                    continue
+                except Exception:
+                    if not self._event_stopped:
+                        logger.debug("Event monitor exiting")
+                    break
+        self._event_thread = threading.Thread(target=_run, daemon=True)
+        self._event_thread.start()
+
+    def on(self, event_name: str, callback):
+        """Register a callback for a CDP event (e.g. Runtime.bindingCalled)."""
+        self._event_listeners.setdefault(event_name, []).append(callback)
+
+    def off(self, event_name: str, callback):
+        """Unregister a previously registered event callback."""
+        listeners = self._event_listeners.get(event_name, [])
+        if callback in listeners:
+            listeners.remove(callback)
 
     def send(self, method: str, params: dict = None) -> dict:
         with self.lock:
@@ -173,6 +226,13 @@ class CDPClient:
         return None
 
     def close(self):
+        self._event_stopped = True
+        if self._event_ws:
+            try:
+                self._event_ws.close()
+            except Exception:
+                pass
+            self._event_ws = None
         if self._ws:
             try:
                 self._ws.close()
@@ -192,7 +252,12 @@ class BaseExecutor:
     _teach_last_url = ""
     _verifier: Optional[VerificationEngine] = None
     _state_lock = threading.Lock()
+    _browser_lock = threading.Lock()
     _prewarm_started = False
+    _browser_proc: Optional[subprocess.Popen] = None
+    _health_started = False
+    _health_stopped = False
+    _keepalive_timer: Optional[threading.Timer] = None
 
     @classmethod
     def consume_action_events(cls) -> list[dict]:
@@ -208,33 +273,59 @@ class BaseExecutor:
         cls._teach_last_url = cls.get_active_page_url_safe()
         if cls._teach_last_url:
             cls._teach_events.append({"type": "navigate", "url": cls._teach_last_url})
+        # Register CDP binding for push-based events
+        if cls._cdp:
+            cls._cdp.on("Runtime.bindingCalled", cls._on_teach_binding)
+            cls._cdp.send("Runtime.addBinding", {"name": "jarvisPushEvent"})
         cls._inject_teach_capture()
 
     @classmethod
-    def poll_teach_capture(cls):
-        cls._ensure_browser()
-        current_url = cls.get_active_page_url_safe()
-        if current_url and current_url != cls._teach_last_url:
-            cls._teach_last_url = current_url
-            cls._teach_events.append({"type": "navigate", "url": current_url})
-            cls._inject_teach_capture()
-        cls._teach_events.extend(cls._drain_teach_events())
+    def _on_teach_binding(cls, params):
+        """Callback for Runtime.bindingCalled events during teach mode."""
+        if params.get("name") != "jarvisPushEvent":
+            return
+        try:
+            payload = json.loads(params.get("payload", "{}"))
+            if payload:
+                cls._teach_events.append(payload)
+                try:
+                    from core.event_bus import get_event_bus
+                    get_event_bus().emit("teach_event")
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     @classmethod
     def stop_teach_capture(cls) -> list[dict]:
         try:
-            cls.poll_teach_capture()
+            # Flush any remaining events from page
+            if cls._cdp:
+                cls._cdp.off("Runtime.bindingCalled", cls._on_teach_binding)
+                try:
+                    remaining = cls._cdp.evaluate(
+                        "window.__jarvisTeachEvents ? window.__jarvisTeachEvents.splice(0) : []"
+                    )
+                    if isinstance(remaining, list):
+                        cls._teach_events.extend(remaining)
+                except Exception:
+                    pass
         except Exception:
             pass
         return cls._compress_teach_events(cls._teach_events)
 
     @classmethod
     def _inject_teach_capture(cls):
+        """Inject JS event listeners + CDP binding push for teach mode."""
         js = """
         (() => {
           if (window.__jarvisTeachInstalled) return true;
           window.__jarvisTeachInstalled = true;
           window.__jarvisTeachEvents = window.__jarvisTeachEvents || [];
+          const pushEvent = (data) => {
+            window.__jarvisTeachEvents.push(data);
+            try { jarvisPushEvent(JSON.stringify(data)); } catch(e) {}
+          };
           const sensitive = (el) => {
             const hay = [
               el.type, el.name, el.id, el.placeholder,
@@ -275,7 +366,7 @@ class BaseExecutor:
               el.style.outline = origOutline;
               el.style.outlineOffset = origOutlineOffset;
             }, 600);
-            window.__jarvisTeachEvents.push({
+            pushEvent({
               type: "click",
               selector: selectorFor(el),
               label: textOf(el),
@@ -287,7 +378,7 @@ class BaseExecutor:
             const el = ev.target;
             if (!el || !("value" in el || el.isContentEditable)) return;
             if (sensitive(el)) {
-              window.__jarvisTeachEvents.push({
+              pushEvent({
                 type: "sensitive_input",
                 selector: selectorFor(el),
                 label: textOf(el),
@@ -296,7 +387,7 @@ class BaseExecutor:
               });
               return;
             }
-            window.__jarvisTeachEvents.push({
+            pushEvent({
               type: "fill",
               selector: selectorFor(el),
               value: el.isContentEditable ? el.innerText : el.value,
@@ -307,13 +398,27 @@ class BaseExecutor:
           }, true);
           document.addEventListener("keydown", (ev) => {
             if (!["Enter", "Tab", "Escape"].includes(ev.key)) return;
-            window.__jarvisTeachEvents.push({
+            pushEvent({
               type: "press",
               key: ev.key,
               url: location.href,
               ts: Date.now()
             });
           }, true);
+          // Watch for URL changes (pushState, replaceState, popstate)
+          const _pushState = history.pushState;
+          const _replaceState = history.replaceState;
+          history.pushState = function() {
+            _pushState.apply(this, arguments);
+            pushEvent({type: "navigate", url: location.href, ts: Date.now()});
+          };
+          history.replaceState = function() {
+            _replaceState.apply(this, arguments);
+            pushEvent({type: "navigate", url: location.href, ts: Date.now()});
+          };
+          window.addEventListener("popstate", () => {
+            pushEvent({type: "navigate", url: location.href, ts: Date.now()});
+          });
           return true;
         })()
         """
@@ -321,21 +426,6 @@ class BaseExecutor:
             cls._cdp.evaluate(js)
         except Exception as e:
             logger.debug("Teach capture injection failed: %s", e)
-
-    @classmethod
-    def _drain_teach_events(cls) -> list[dict]:
-        js = """
-        (() => {
-          const events = window.__jarvisTeachEvents || [];
-          window.__jarvisTeachEvents = [];
-          return events;
-        })()
-        """
-        try:
-            events = cls._cdp.evaluate(js)
-            return events if isinstance(events, list) else []
-        except Exception:
-            return []
 
     @classmethod
     def _compress_teach_events(cls, events: list[dict]) -> list[dict]:
@@ -436,12 +526,16 @@ class BaseExecutor:
 
     @classmethod
     def close(cls):
+        cls._stop_health_checks()
+        cls._kill_process(cls._browser_proc)
+        cls._browser_proc = None
         if cls._cdp:
             try:
                 cls._cdp.close()
             except:
                 pass
             cls._cdp = None
+        cls._clear_pid()
 
     @classmethod
     def prewarm(cls):
@@ -451,14 +545,108 @@ class BaseExecutor:
         try:
             t0 = time.time()
             cls._ensure_browser(force=True)
-            logger.info("Browser prewarmed in %.2fs", time.time() - t0)
+            logger.info("[CDP] Browser prewarmed in %.2fs", time.time() - t0)
         except Exception as e:
             logger.warning("Browser prewarm failed: %s", e)
 
     @classmethod
-    def start_keepalive(cls):
-        """Browser launches on-demand when first CDP command is issued.
-        No keep-warm thread needed — saves CPU and avoids random browser launches."""
+    def _write_pid(cls, pid: int):
+        SIDECAR_PIDS_DIR.mkdir(parents=True, exist_ok=True)
+        (SIDECAR_PIDS_DIR / f"browser-{OBSCURA_PORT}.pid").write_text(str(pid))
+
+    @classmethod
+    def _clear_pid(cls):
+        pid_file = SIDECAR_PIDS_DIR / f"browser-{OBSCURA_PORT}.pid"
+        try:
+            if pid_file.exists():
+                pid_file.unlink()
+        except Exception:
+            pass
+
+    @classmethod
+    def _reap_stale_pids(cls):
+        SIDECAR_PIDS_DIR.mkdir(parents=True, exist_ok=True)
+        for pid_file in SIDECAR_PIDS_DIR.glob("*.pid"):
+            try:
+                pid = int(pid_file.read_text().strip())
+                if IS_WINDOWS:
+                    subprocess.run(["taskkill", "/f", "/pid", str(pid)],
+                                   capture_output=True, timeout=5)
+                else:
+                    os.kill(pid, 15)
+                    time.sleep(0.3)
+                    os.kill(pid, 9)
+            except Exception:
+                pass
+            try:
+                pid_file.unlink()
+            except Exception:
+                pass
+
+    @classmethod
+    def _start_health_checks(cls):
+        """Timer-based keepalive every 30s + PID health check. No polling."""
+        if cls._health_started:
+            return
+        cls._health_started = True
+        cls._health_stopped = False
+        cls._keepalive_timer: threading.Timer | None = None
+
+        def _keepalive():
+            if cls._health_stopped:
+                return
+            try:
+                if cls._cdp:
+                    # Check browser process first (cheapest check)
+                    proc_alive = True
+                    if cls._browser_proc:
+                        proc_alive = cls._browser_proc.poll() is None
+                    if not proc_alive:
+                        logger.warning("[CDP] Browser process died, auto-resetting...")
+                        cls._ensure_browser(force=True)
+                    elif cls._cdp.is_alive():
+                        # Send keepalive to prevent WebSocket idle timeout
+                        cls._cdp.send("Target.getTargets")
+                    else:
+                        logger.warning("[CDP] Health check failed, auto-resetting...")
+                        cls._ensure_browser(force=True)
+            except Exception:
+                pass
+            finally:
+                if not cls._health_stopped:
+                    cls._keepalive_timer = threading.Timer(KEEPALIVE_INTERVAL, _keepalive)
+                    cls._keepalive_timer.daemon = True
+                    cls._keepalive_timer.start()
+
+        cls._keepalive_timer = threading.Timer(KEEPALIVE_INTERVAL, _keepalive)
+        cls._keepalive_timer.daemon = True
+        cls._keepalive_timer.start()
+        logger.info(f"[CDP] Keepalive timer started ({KEEPALIVE_INTERVAL}s interval)")
+
+    @classmethod
+    def _stop_health_checks(cls):
+        cls._health_stopped = True
+        if cls._keepalive_timer:
+            cls._keepalive_timer.cancel()
+        cls._health_started = False
+
+    @staticmethod
+    def _kill_process(proc: subprocess.Popen):
+        if proc is None:
+            return
+        try:
+            if IS_WINDOWS:
+                subprocess.run(["taskkill", "/f", "/pid", str(proc.pid)],
+                               capture_output=True, timeout=5)
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        except Exception:
+            pass
 
     @classmethod
     def _get_browser_paths(cls) -> list[tuple[str, str]]:
@@ -502,109 +690,128 @@ class BaseExecutor:
 
     @classmethod
     def _ensure_browser(cls, force: bool = True):
-        if cls._cdp and not cls._cdp.is_alive():
-            logger.warning("CDP stale, resetting...")
-            cls.close()
-
-        if not cls._cdp:
-            cls._cdp = CDPClient(port=OBSCURA_PORT)
-            connected = cls._is_port_in_use(OBSCURA_PORT) and cls._cdp.connect()
-
-            stealth_mode = os.getenv("USE_OBSCURA", "false").lower() == "true"
-
-            if connected:
-                is_obscura = False
-                try:
-                    resp = requests.get(f"http://127.0.0.1:{OBSCURA_PORT}/json/version", timeout=1)
-                    is_obscura = "Obscura" in resp.json().get("Browser", "")
-                except Exception:
-                    pass
-
-                if stealth_mode and not is_obscura:
-                    logger.info("Stealth mode: switching to Obscura")
-                    cls.close()
-                    connected = False
-                elif not stealth_mode and is_obscura:
-                    logger.info("Visible mode: switching to headful browser")
-                    cls.close()
-                    connected = False
-
-            if connected:
-                if not cls._verifier:
-                    cls._verifier = VerificationEngine(cls._cdp)
-                else:
-                    cls._verifier.cdp = cls._cdp
-                return
-
-            if not force:
-                return
-
-            stealth_mode = os.getenv("USE_OBSCURA", "false").lower() == "true"
-            if stealth_mode:
-                logger.info("Stealth mode: starting Obscura...")
-                if cls._start_obscura():
-                    cls._cdp = CDPClient(port=OBSCURA_PORT)
-                    if cls._cdp.connect():
+        with cls._browser_lock:
+            t_start = time.time()
+            _cdp_boot = False
+            if cls._cdp and not cls._cdp.is_alive():
+                logger.warning("[CDP] Stale connection, resetting...")
+                _cdp_boot = True
+                _cdp_boot = True
+                cls.close()
+    
+            if not cls._cdp:
+                cls._cdp = CDPClient(port=OBSCURA_PORT)
+                connected = cls._is_port_in_use(OBSCURA_PORT) and cls._cdp.connect()
+    
+                stealth_mode = os.getenv("USE_OBSCURA", "false").lower() == "true"
+    
+                if connected:
+                    is_obscura = False
+                    try:
+                        resp = requests.get(f"http://127.0.0.1:{OBSCURA_PORT}/json/version", timeout=1)
+                        is_obscura = "Obscura" in resp.json().get("Browser", "")
+                    except Exception:
+                        pass
+    
+                    if stealth_mode and not is_obscura:
+                        logger.info("Stealth mode: switching to Obscura")
+                        cls.close()
+                        connected = False
+                    elif not stealth_mode and is_obscura:
+                        logger.info("Visible mode: switching to headful browser")
+                        cls.close()
+                        connected = False
+    
+                if connected:
+                    if not cls._verifier:
                         cls._verifier = VerificationEngine(cls._cdp)
-                        return
-                raise RuntimeError("Obscura failed to start")
-
-            logger.info("Launching isolated browser...")
-            browsers = cls._get_browser_paths()
-            if not browsers:
-                logger.warning("No Chromium browser found. Trying Obscura as fallback...")
-                if cls._start_obscura():
-                    cls._cdp = CDPClient(port=OBSCURA_PORT)
-                    if cls._cdp.connect():
-                        cls._verifier = VerificationEngine(cls._cdp)
-                        return
-                raise RuntimeError(
-                    "No Chromium browser or Obscura found. "
-                    "Please install Chrome, Brave, or Edge."
-                )
-
-            for found_path, name in browsers:
-                logger.info(f"Launching {name}: {found_path}")
-                BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-                flags = [
-                    found_path,
-                    f"--remote-debugging-port={OBSCURA_PORT}",
-                    "--remote-debugging-address=127.0.0.1",
-                    f"--user-data-dir={BROWSER_PROFILE_DIR.resolve()}",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-background-networking",
-                    "--disable-component-update",
-                    "--disable-sync",
-                    "--metrics-recording-only",
-                    "--mute-audio",
-                    "--no-pings",
-                ]
-                if IS_WINDOWS:
-                    flags.append("--disable-gpu")
-                    if BROWSER_START_MINIMIZED:
-                        flags.append("--start-minimized")
-                flags.append("about:blank")
-                try:
-                    popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-                    if IS_WINDOWS:
-                        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-                    subprocess.Popen(flags, **popen_kwargs)
-                    if cls._wait_for_cdp(timeout=12):
+                    else:
+                        cls._verifier.cdp = cls._cdp
+                    if _cdp_boot:
+                        logger.info(f"CDP stale resolved in {time.time() - t_start:.2f}s")
+                    cls._start_health_checks()
+                    return
+    
+                if not force:
+                    logger.info(f"Browser not found (force=False) in {time.time() - t_start:.2f}s")
+                    return
+    
+                stealth_mode = os.getenv("USE_OBSCURA", "false").lower() == "true"
+                if stealth_mode:
+                    logger.info("Stealth mode: starting Obscura...")
+                    if cls._start_obscura():
                         cls._cdp = CDPClient(port=OBSCURA_PORT)
                         if cls._cdp.connect():
                             cls._verifier = VerificationEngine(cls._cdp)
+                            cls._write_pid(cls._browser_proc.pid)
+                            cls._start_health_checks()
+                            logger.info(f"Obscura launched in {time.time() - t_start:.2f}s")
                             return
-                    else:
-                        logger.warning(f"{name} launched but CDP not responding on port {OBSCURA_PORT}")
-                except Exception as e:
-                    logger.warning(f"Failed to launch {name}: {e}")
-                    continue
-
-            raise RuntimeError(
-                f"Could not launch any browser on port {OBSCURA_PORT}. "
-                "Is a Chromium-based browser installed?"
-            )
+                    raise RuntimeError("Obscura failed to start")
+    
+                logger.info("Launching isolated browser...")
+                browsers = cls._get_browser_paths()
+                if not browsers:
+                    logger.warning("No Chromium browser found. Trying Obscura as fallback...")
+                    if cls._start_obscura():
+                        cls._cdp = CDPClient(port=OBSCURA_PORT)
+                        if cls._cdp.connect():
+                            cls._verifier = VerificationEngine(cls._cdp)
+                            cls._write_pid(cls._browser_proc.pid)
+                            cls._start_health_checks()
+                            logger.info(f"Obscura fallback launched in {time.time() - t_start:.2f}s")
+                            return
+                    raise RuntimeError(
+                        "No Chromium browser or Obscura found. "
+                        "Please install Chrome, Brave, or Edge."
+                    )
+    
+                for found_path, name in browsers:
+                    logger.info(f"Launching {name}: {found_path}")
+                    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+                    flags = [
+                        found_path,
+                        f"--remote-debugging-port={OBSCURA_PORT}",
+                        "--remote-debugging-address=127.0.0.1",
+                        f"--user-data-dir={BROWSER_PROFILE_DIR.resolve()}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-background-networking",
+                        "--disable-component-update",
+                        "--disable-sync",
+                        "--metrics-recording-only",
+                        "--mute-audio",
+                        "--no-pings",
+                    ]
+                    if IS_WINDOWS:
+                        flags.append("--disable-gpu")
+                        if BROWSER_START_MINIMIZED:
+                            flags.append("--start-minimized")
+                    flags.append("about:blank")
+                    try:
+                        popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+                        if IS_WINDOWS:
+                            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                        proc = subprocess.Popen(flags, **popen_kwargs)
+                        cls._browser_proc = proc
+                        if cls._wait_for_cdp(timeout=BROWSER_BOOT_TIMEOUT):
+                            cls._cdp = CDPClient(port=OBSCURA_PORT)
+                            if cls._cdp.connect():
+                                cls._verifier = VerificationEngine(cls._cdp)
+                                cls._write_pid(proc.pid)
+                                cls._start_health_checks()
+                                logger.info(f"Browser launched in {time.time() - t_start:.2f}s")
+                                return
+                        else:
+                            logger.warning(f"{name} launched but CDP not responding on port {OBSCURA_PORT}")
+                    except Exception as e:
+                        logger.warning(f"Failed to launch {name}: {e}")
+                        continue
+    
+                raise RuntimeError(
+                    f"Could not launch any browser on port {OBSCURA_PORT}. "
+                    "Is a Chromium-based browser installed?"
+                )
 
     @classmethod
     def _start_obscura(cls) -> bool:
@@ -616,12 +823,13 @@ class BaseExecutor:
             return False
         try:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [str(obscura_path), "serve", "--port", str(OBSCURA_PORT), "--stealth"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
             )
+            cls._browser_proc = proc
             return cls._wait_for_cdp(timeout=8)
         except Exception as e:
             logger.warning("Failed to start Obscura: %s", e)
@@ -711,7 +919,7 @@ class BaseExecutor:
                     return True
             except Exception:
                 pass
-            time.sleep(0.2)
+            time.sleep(0.05)
         return False
 
     @classmethod
@@ -1123,3 +1331,9 @@ class BaseExecutor:
                     time.sleep(delay * (attempt + 1))
         logger.warning(f"All {retries} retries failed: {last_e}")
         return None
+
+# Startup: reap any stale browser processes from previous runs
+try:
+    BaseExecutor._reap_stale_pids()
+except Exception:
+    pass

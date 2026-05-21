@@ -475,10 +475,10 @@ class _pc_facade:
         _count += 1
         try:
             from executors.pc_executor import PCExecutor
-            from core.planner import IntentResult
+            from core.planner import IntentResult, IntentType
             _pc = PCExecutor()
             intent = IntentResult(
-                intent="pc_action",
+                intent=IntentType.PC_ACTION,
                 app="pc",
                 target="",
                 data={"operation": operation, **kwargs},

@@ -1,0 +1,115 @@
+{
+  "timestamp": "2026-05-19 14:08:26",
+  "total_commands": 20,
+  "correct": 20,
+  "errors": 0,
+  "timing_ms": {
+    "avg": 0.15,
+    "p50": 0.18,
+    "p95": 0.258,
+    "fastest": 0.033,
+    "slowest": 0.258
+  },
+  "details": {
+    "open youtube": {
+      "time_ms": 0.234,
+      "status": "OK",
+      "steps": 1
+    },
+    "volume up": {
+      "time_ms": 0.203,
+      "status": "OK",
+      "steps": 1
+    },
+    "search python tutorials": {
+      "time_ms": 0.071,
+      "status": "OK",
+      "steps": 1
+    },
+    "what time is it": {
+      "time_ms": 0.193,
+      "status": "OK",
+      "steps": 1
+    },
+    "type hello world": {
+      "time_ms": 0.033,
+      "status": "OK",
+      "steps": 1
+    },
+    "minimize window": {
+      "time_ms": 0.187,
+      "status": "OK",
+      "steps": 1
+    },
+    "close tab": {
+      "time_ms": 0.18,
+      "status": "OK",
+      "steps": 1
+    },
+    "switch to discord": {
+      "time_ms": 0.258,
+      "status": "OK",
+      "steps": 1
+    },
+    "take a screenshot": {
+      "time_ms": 0.203,
+      "status": "OK",
+      "steps": 1
+    },
+    "lock pc": {
+      "time_ms": 0.18,
+      "status": "OK",
+      "steps": 1
+    },
+    "open calculator": {
+      "time_ms": 0.184,
+      "status": "OK",
+      "steps": 1
+    },
+    "remind me in 5 minutes to check the oven": {
+      "time_ms": 0.058,
+      "status": "OK",
+      "steps": 1
+    },
+    "scroll down": {
+      "time_ms": 0.188,
+      "status": "OK",
+      "steps": 1
+    },
+    "click the first link": {
+      "time_ms": 0.055,
+      "status": "OK",
+      "steps": 1
+    },
+    "hello jarvis": {
+      "time_ms": 0.051,
+      "status": "OK",
+      "steps": 1
+    },
+    "exit": {
+      "time_ms": 0.169,
+      "status": "OK",
+      "steps": 1
+    },
+    "search my memory": {
+      "time_ms": 0.045,
+      "status": "OK",
+      "steps": 1
+    },
+    "next track": {
+      "time_ms": 0.172,
+      "status": "OK",
+      "steps": 1
+    },
+    "night light": {
+      "time_ms": 0.172,
+      "status": "OK",
+      "steps": 1
+    },
+    "copy url": {
+      "time_ms": 0.17,
+      "status": "OK",
+      "steps": 1
+    }
+  }
+}

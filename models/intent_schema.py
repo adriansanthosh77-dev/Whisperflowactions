@@ -4,16 +4,75 @@ Removed Pydantic to ensure compatibility with Python 3.14.
 """
 from typing import Optional, Any, Literal
 from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class IntentType(StrEnum):
+    BROWSER_ACTION = "browser_action"
+    CHAT = "chat"
+    CHAT_REFLEX = "chat_reflex"
+    CREATE_TASK = "create_task"
+    DESCRIBE_SCREEN = "describe_screen"
+    DICTATION_MODE = "dictation_mode"
+    OPEN_APP = "open_app"
+    PC_ACTION = "pc_action"
+    REMINDER = "reminder"
+    REPLY_PROFESSIONALLY = "reply_professionally"
+    SEND_MESSAGE = "send_message"
+    SUMMARIZE = "summarize"
+    TAUGHT_WORKFLOW = "taught_workflow"
+    UNKNOWN = "unknown"
+
+
+_REQUIRED_PARAMS: dict[IntentType, set[str]] = {
+    IntentType.BROWSER_ACTION: set(),
+    IntentType.CHAT: {"topic"},
+    IntentType.CHAT_REFLEX: {"mode"},
+    IntentType.CREATE_TASK: {"text"},
+    IntentType.DESCRIBE_SCREEN: set(),
+    IntentType.DICTATION_MODE: {"operation"},
+    IntentType.OPEN_APP: set(),
+    IntentType.PC_ACTION: set(),
+    IntentType.REMINDER: {"text", "delay_seconds"},
+    IntentType.SEND_MESSAGE: {"message"},
+    IntentType.SUMMARIZE: set(),
+    IntentType.TAUGHT_WORKFLOW: {"steps"},
+    IntentType.UNKNOWN: set(),
+}
 
 
 @dataclass
 class IntentResult:
-    intent: str
-    app: str = "browser"      # free-form: whatsapp | gmail | youtube | any site
-    target: str = ""          # contact name, page title, task title, app name
+    intent: IntentType
+    app: str = "browser"
+    target: str = ""
     data: dict[str, Any] = field(default_factory=dict)
-    confidence: float = 1.0   # 0.0–1.0, set by parser/planner
-    raw_text: str = ""        # original transcription
+    confidence: float = 1.0
+    raw_text: str = ""
+    query: str = ""
+    requires_verification: bool = True
+    max_retries: int = 0
+    step_id: str = ""
+    depends_on: list[str] = field(default_factory=list)
+    on_failure: str = "abort"
+    parallel_group: str = ""
+
+    def validate(self) -> list[str]:
+        missing: list[str] = []
+        for key in _REQUIRED_PARAMS.get(self.intent, set()):
+            if key in ("topic", "mode", "operation", "steps"):
+                if key not in self.data:
+                    missing.append(key)
+            elif key == "text":
+                if not self.data.get("text"):
+                    missing.append(key)
+            elif key == "delay_seconds":
+                if "delay_seconds" not in self.data:
+                    missing.append(key)
+            elif key == "message":
+                if not self.data.get("message"):
+                    missing.append(key)
+        return missing
 
 
 SafetyLevel = Literal["safe", "confirm", "blocked", "forbidden"]

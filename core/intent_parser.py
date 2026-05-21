@@ -8,7 +8,7 @@ import time
 import logging
 import os
 import requests
-from models.intent_schema import IntentResult, Context
+from models.intent_schema import IntentResult, IntentType, Context
 logger = logging.getLogger(__name__)
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").strip().lower()
@@ -68,8 +68,13 @@ class IntentParser:
             elapsed = time.time() - start
             logger.info(f"Intent parsed in {elapsed:.2f}s via {self.provider}")
 
+            raw_intent = parsed.get("intent", "unknown")
+            try:
+                intent = IntentType(raw_intent)
+            except ValueError:
+                intent = IntentType.UNKNOWN
             return IntentResult(
-                intent=parsed.get("intent", "unknown"),
+                intent=intent,
                 app=parsed.get("app", "unknown"),
                 target=parsed.get("target", ""),
                 data=parsed.get("data", {}),
@@ -112,4 +117,4 @@ class IntentParser:
         return json.loads(resp.json()["message"]["content"])
 
     def _fallback(self, text: str) -> IntentResult:
-        return IntentResult(intent="unknown", app="unknown", target="", data={}, confidence=0.0, raw_text=text)
+        return IntentResult(intent=IntentType.UNKNOWN, app="unknown", target="", data={}, confidence=0.0, raw_text=text)

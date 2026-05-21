@@ -8,6 +8,7 @@ Schema:
 import json
 import sqlite3
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 import dataclasses
@@ -40,6 +41,32 @@ class FeedbackStore:
                 learned_note TEXT
             )
         """)
+        # FTS5 for full-text search across commands and results
+        try:
+            self.conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+                    raw_text, action_result, content='sessions', content_rowid='id'
+                )
+            """)
+            # Triggers to keep FTS in sync
+            self.conn.executescript("""
+                CREATE TRIGGER IF NOT EXISTS sessions_fts_insert AFTER INSERT ON sessions BEGIN
+                    INSERT INTO sessions_fts(rowid, raw_text, action_result)
+                    VALUES (new.id, new.raw_text, new.action_result);
+                END;
+                CREATE TRIGGER IF NOT EXISTS sessions_fts_delete AFTER DELETE ON sessions BEGIN
+                    INSERT INTO sessions_fts(sessions_fts, rowid, raw_text, action_result)
+                    VALUES ('delete', old.id, old.raw_text, old.action_result);
+                END;
+                CREATE TRIGGER IF NOT EXISTS sessions_fts_update AFTER UPDATE ON sessions BEGIN
+                    INSERT INTO sessions_fts(sessions_fts, rowid, raw_text, action_result)
+                    VALUES ('delete', old.id, old.raw_text, old.action_result);
+                    INSERT INTO sessions_fts(rowid, raw_text, action_result)
+                    VALUES (new.id, new.raw_text, new.action_result);
+                END;
+            """)
+        except Exception as e:
+            logger.warning(f"FTS5 setup skipped (may already exist): {e}")
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS ui_action_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -233,6 +260,27 @@ class FeedbackStore:
             )
         return hints
 
+    def search_sessions(self, query: str, limit: int = 10) -> list[dict]:
+        """Full-text search across command history using FTS5."""
+        try:
+            cursor = self.conn.execute(
+                """
+                SELECT s.id, s.timestamp, s.raw_text, s.action_result, s.success,
+                       snippet(sessions_fts, 0, '<b>', '</b>', '...', 32) AS highlighted
+                FROM sessions_fts fts
+                JOIN sessions s ON s.id = fts.rowid
+                WHERE sessions_fts MATCH ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (query, limit),
+            )
+            cols = [d[0] for d in cursor.description]
+            return [dict(zip(cols, row)) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.debug(f"FTS5 search failed: {e}")
+            return []
+
     def _build_learned_note(
         self,
         intent: IntentResult,
@@ -251,3 +299,16 @@ class FeedbackStore:
 
     def close(self):
         self.conn.close()
+
+
+_FEEDBACK_STORE_INSTANCE = None
+_FEEDBACK_LOCK = threading.Lock()
+
+
+def get_feedback_store() -> FeedbackStore:
+    global _FEEDBACK_STORE_INSTANCE
+    if _FEEDBACK_STORE_INSTANCE is None:
+        with _FEEDBACK_LOCK:
+            if _FEEDBACK_STORE_INSTANCE is None:
+                _FEEDBACK_STORE_INSTANCE = FeedbackStore()
+    return _FEEDBACK_STORE_INSTANCE

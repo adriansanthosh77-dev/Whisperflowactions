@@ -32,8 +32,8 @@ def check_parakeet_health() -> tuple[bool, str]:
     # Check model files in huggingface cache
     expected_files = [
         "config.json",
-        "encoder-model.onnx",
-        "decoder_joint-model.onnx",
+        "encoder-model.int8.onnx",
+        "decoder_joint-model.int8.onnx",
     ]
     snapshots_dir = _CACHE / "snapshots"
     if not snapshots_dir.exists():
@@ -50,8 +50,9 @@ def check_parakeet_health() -> tuple[bool, str]:
 
 
 def preprocess_audio(wav_bytes: bytes, target_rms: float = 0.15) -> bytes:
-    """Apply light preprocessing: normalize RMS level and trim DC offset.
-    Operates on normalized float samples internally to avoid int16 truncation.
+    """Apply light preprocessing: normalize peak to −6dBFS, remove DC offset.
+    Uses peak normalization (not RMS) to minimize noise amplification
+    for quiet recordings.
     Returns preprocessed WAV bytes (same format in/out).
     """
     try:
@@ -69,10 +70,10 @@ def preprocess_audio(wav_bytes: bytes, target_rms: float = 0.15) -> bytes:
         dc = np.mean(samples)
         samples -= dc
 
-        # RMS normalization (now in float range)
-        rms = math.sqrt(np.mean(samples ** 2))
-        if rms > 0.001:
-            gain = target_rms / rms
+        # Peak normalization: bring peak to 0.5 (−6dBFS) if quieter
+        peak = np.max(np.abs(samples))
+        if peak < 0.5 and peak > 0.001:
+            gain = 0.5 / peak
             samples = np.clip(samples * gain, -1.0, 1.0)
 
         # Convert back to int16
@@ -87,7 +88,7 @@ def preprocess_audio(wav_bytes: bytes, target_rms: float = 0.15) -> bytes:
         return wav_bytes
 
 
-def trim_silence(wav_bytes: bytes, threshold: float = 0.01, frame_ms: int = 10) -> tuple[bytes, float]:
+def trim_silence(wav_bytes: bytes, threshold: float = 0.005, frame_ms: int = 10) -> tuple[bytes, float]:
     """Remove leading/trailing silence from a WAV.
     Returns (trimmed_wav_bytes, speech_duration_seconds).
     Returns original wav_bytes if all silence or on error.
@@ -179,26 +180,37 @@ class ParakeetSTT:
         self._model = None
         self._load_error: Optional[str] = None
         self._load_event = threading.Event()
+        self._infer_lock = threading.Lock()
+        self._load_lock = threading.Lock()
         if not lazy:
             self._load_model()
 
     def _load_model(self):
-        """Load the Parakeet ONNX model. Can block up to ~30s."""
-        try:
-            import onnx_asr
-            logger.info(f"Loading Parakeet TDT ({MODEL_NAME})...")
-            # Use CPU provider explicitly (DML can cause hangs with this model)
-            self._model = onnx_asr.load_model(
-                MODEL_NAME,
-                providers=["CPUExecutionProvider"],
-            )
-            logger.info("Parakeet TDT loaded.")
-        except Exception as e:
-            self._load_error = str(e)
-            logger.error(f"Parakeet load failed: {e}")
-            self._model = None
-        finally:
-            self._load_event.set()
+        """Load the Parakeet ONNX model. Can block up to ~30s.
+        Thread-safe — only one load attempt succeeds."""
+        if self._model is not None:
+            return
+        with self._load_lock:
+            if self._model is not None:
+                return
+            try:
+                import onnx_asr
+                logger.info(f"Loading Parakeet TDT ({MODEL_NAME})...")
+                # Use INT8 quantization for fast loading (~6s vs ~25s for FP32).
+                # Peak normalization in preprocess_audio() compensates for INT8's
+                # sensitivity to quiet audio.
+                self._model = onnx_asr.load_model(
+                    MODEL_NAME,
+                    providers=["CPUExecutionProvider"],
+                    quantization="int8",
+                )
+                logger.info("Parakeet TDT loaded (INT8/CPU).")
+            except Exception as e:
+                self._load_error = str(e)
+                logger.error(f"Parakeet load failed: {e}")
+                self._model = None
+            finally:
+                self._load_event.set()
 
     def wait_until_ready(self, timeout: float = 60.0) -> bool:
         """Block until model is loaded. Returns True if ready."""
@@ -226,39 +238,41 @@ class ParakeetSTT:
         if not self._model:
             return None
 
-        try:
-            if wav_bytes[:4] == b"RIFF":
-                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                    raw = wf.readframes(wf.getnframes())
-                    sr = wf.getframerate()
-            else:
-                raw = wav_bytes
-                sr = 16000
-
-            audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            text = self._model.recognize(audio, sample_rate=sr)
-
-            if not text:
-                return None
-
-            text = re.sub(r'<[^>]+>', '', text).strip()
-            if not text:
-                return None
-
-            # Estimate duration from audio if not provided
-            if audio_duration <= 0 and wav_bytes[:4] == b"RIFF":
-                try:
+        with self._infer_lock:
+            try:
+                if wav_bytes[:4] == b"RIFF":
                     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                        audio_duration = wf.getnframes() / max(wf.getframerate(), 1)
-                except Exception:
-                    audio_duration = 0.0
+                        raw = wf.readframes(wf.getnframes())
+                        sr = wf.getframerate()
+                else:
+                    raw = wav_bytes
+                    sr = 16000
 
-            confidence = estimate_confidence(text, audio_duration)
-            return text, confidence
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                raw_text = self._model.recognize(audio, sample_rate=sr)
 
-        except Exception as e:
-            logger.error(f"Parakeet transcribe error: {e}")
-            return None
+                if not raw_text:
+                    logger.warning(f"Parakeet returned empty (audio dur={audio_duration:.2f}s, len={len(audio)})")
+                    return None
+
+                text = re.sub(r'<[^>]+>', '', raw_text).strip()
+                if not text:
+                    logger.warning(f"Parakeet returned only tags: '{raw_text[:100]}' (dur={audio_duration:.2f}s)")
+                    return None
+
+                # Estimate duration from audio if not provided
+                if audio_duration <= 0 and wav_bytes[:4] == b"RIFF":
+                    try:
+                        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                            audio_duration = wf.getnframes() / max(wf.getframerate(), 1)
+                    except Exception:
+                        audio_duration = 0.0
+
+                confidence = estimate_confidence(text, audio_duration)
+                return text, confidence
+            except Exception as e:
+                logger.error(f"Parakeet transcribe error: {e}")
+                return None
 
 
 _PARASKEET_INSTANCE = None

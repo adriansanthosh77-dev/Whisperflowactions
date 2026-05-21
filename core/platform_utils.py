@@ -70,6 +70,11 @@ def launch_app(name_or_path: str) -> bool:
             if path:
                 os.startfile(path)
                 return True
+            # Try App Execution Alias via the alias table (e.g. "calculator" → "calc.exe")
+            alias = _APP_ALIASES_WIN.get(name)
+            if alias:
+                os.startfile(alias)
+                return True
             os.startfile(name)
             return True
         elif IS_MAC:

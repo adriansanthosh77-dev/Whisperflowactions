@@ -81,21 +81,45 @@
         #teach-panel .step-item { opacity: 0; transition: opacity 0.3s ease-in; padding: 1px 0; }
         #teach-panel .step-item.visible { opacity: 1; }
         .mini #teach-panel { display: none !important; }
+        #caption-panel {
+            position: absolute; bottom: 45px; left: 50%; transform: translateX(-50%);
+            width: 88%; z-index: 15; text-align: center; pointer-events: none;
+            font-family: var(--font-sub); font-size: 11px; color: var(--accent-color);
+            opacity: 0; transition: opacity 0.2s ease-in;
+            text-shadow: 0 0 8px rgba(0,0,0,0.9), 0 0 3px var(--accent-color);
+            line-height: 1.5; max-height: 44px; overflow: hidden;
+            letter-spacing: 0.5px;
+        }
+        #caption-panel.visible { opacity: 0.85; }
+        #caption-panel .caption-char { display: inline; animation: char-appear 0.05s ease-out; }
+        @keyframes char-appear { 0% { opacity: 0; filter: blur(2px); } 100% { opacity: 1; filter: blur(0); } }
+        #confidence-ring {
+            position: absolute; width: 72%; height: 72%; border-radius: 50%;
+            border: 2px solid transparent; pointer-events: none; z-index: 5;
+            transition: border-color 0.3s ease, opacity 0.3s ease;
+            opacity: 0;
+        }
+        #confidence-ring.active { opacity: 0.6; }
+        #confidence-ring.pulse { animation: ring-pulse 1.5s ease-in-out infinite; }
+        @keyframes ring-pulse { 0%, 100% { transform: scale(1); opacity: 0.4; } 50% { transform: scale(1.04); opacity: 0.7; } }
+        .mini #caption-panel { display: none !important; }
         canvas#electron-mesh { position: absolute; top: 0; left: 0; width: 100%; height: 100%; mix-blend-mode: screen; }
     </style>
 </head>
 <body class="state-idle">
-    <div id="hud-container">
+    <div id="hud-container" class="mini">
         <div class="track t-1"></div>
         <div class="track t-2"></div>
         <div class="track t-3"></div>
         <div class="glass-orb">
             <canvas id="electron-mesh"></canvas>
+            <div id="confidence-ring"></div>
             <div class="hud-content">
                 <div id="title">JARVIS</div>
                 <div id="subtitle">SYSTEM IDLE</div>
             </div>
             <div id="teach-panel"></div>
+            <div id="caption-panel"></div>
         </div>
     </div>
     <script>
@@ -193,7 +217,7 @@
         let ws;
         function connect() {
             if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-            ws = new WebSocket('ws://127.0.0.1:9223');
+            ws = new WebSocket('ws://127.0.0.1:' + (window.WS_PORT || 9223));
             ws.onclose = () => setTimeout(connect, 3000);
             ws.onmessage = (event) => {
                 const d = JSON.parse(event.data);
@@ -209,6 +233,31 @@
                     panel.appendChild(item);
                     requestAnimationFrame(() => item.classList.add('visible'));
                     panel.scrollTop = panel.scrollHeight;
+                }
+                else if (d.type === 'caption') {
+                    const cp = document.getElementById('caption-panel');
+                    const ring = document.getElementById('confidence-ring');
+                    if (d.final) {
+                        cp.textContent = '';
+                        cp.classList.remove('visible');
+                        ring.classList.remove('active', 'pulse');
+                    } else if (d.text) {
+                        // Character-by-character animation
+                        if (cp.textContent !== d.text) {
+                            cp.textContent = '';
+                            for (let i = 0; i < d.text.length; i++) {
+                                const span = document.createElement('span');
+                                span.className = 'caption-char';
+                                span.textContent = d.text[i];
+                                span.style.animationDelay = (i * 15) + 'ms';
+                                cp.appendChild(span);
+                            }
+                        }
+                        cp.classList.add('visible');
+                        // Pulse confidence ring
+                        ring.style.borderColor = getComputedStyle(document.body).getPropertyValue('--accent-color').trim();
+                        ring.classList.add('active', 'pulse');
+                    }
                 }
             };
         }

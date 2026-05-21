@@ -51,7 +51,7 @@ STT_MODEL_LONG = os.getenv("STT_MODEL_LONG", "medium.en").strip()
 LONG_PHRASE_THRESHOLD = float(os.getenv("STT_LONG_THRESHOLD", "2.0"))
 LOW_CONF_THRESHOLD = float(os.getenv("STT_LOW_CONF_THRESHOLD", "0.6"))
 PARAKEET_RETRIES = int(os.getenv("PARAKEET_RETRIES", "1"))
-MIN_STT_SPEECH_SECONDS = float(os.getenv("MIN_STT_SPEECH_SECONDS", "0.35"))
+MIN_STT_SPEECH_SECONDS = float(os.getenv("MIN_STT_SPEECH_SECONDS", "0.7"))
 SHORT_STT_FALLBACK_LOAD = os.getenv("SHORT_STT_FALLBACK_LOAD", "false").strip().lower() in ("1", "true", "yes")
 
 REFLEX_PROMPTS = (
@@ -99,13 +99,16 @@ class STTEngine:
     _large_ready = threading.Event()
 
     def __init__(self):
-        threading.Thread(target=self._load_tiny, daemon=True).start()
-        if STT_PROVIDER == "whisper":
+        if STT_PROVIDER == "parakeet":
+            # Quick Parakeet health check (file existence, <1s)
+            threading.Thread(target=self._check_parakeet_health, daemon=True).start()
+            # Eagerly load Parakeet at boot so first command gets full speed
+            threading.Thread(target=self._warm_parakeet, daemon=True).start()
+        else:
+            threading.Thread(target=self._load_tiny, daemon=True).start()
             threading.Thread(target=self._warm_large, daemon=True).start()
-        # Warm up faster-whisper with a dummy call after model loads
-        threading.Thread(target=self._warm_fw_tiny, daemon=True).start()
-        # Quick Parakeet health check (file existence, <1s) — model loads on demand
-        threading.Thread(target=self._check_parakeet_health, daemon=True).start()
+            # Warm up faster-whisper with a dummy call after model loads
+            threading.Thread(target=self._warm_fw_tiny, daemon=True).start()
         logger.info(
             f"STT: short={STT_MODEL_SHORT}, long={STT_MODEL_LONG}, "
             f"threshold={LONG_PHRASE_THRESHOLD}s, "
@@ -194,6 +197,27 @@ class STTEngine:
             self._parakeet_healthy = False
             self._parakeet_health_reason = str(e)
 
+    def _warm_parakeet(self):
+        """Eagerly load Parakeet model at boot so first command is fast."""
+        try:
+            from core.stt_parakeet import get_parakeet_stt
+            pk = get_parakeet_stt(lazy=True)
+            if pk and not pk.is_loaded():
+                logger.info("Eagerly loading Parakeet model at boot...")
+                pk._load_model()
+                logger.info("Parakeet model loaded at boot")
+        except Exception as e:
+            logger.warning(f"Parakeet warm load failed: {e}")
+
+    def is_ready(self) -> bool:
+        """Check if STT engine is ready for transcribing.
+        For Parakeet, this means the model is loaded."""
+        if STT_PROVIDER == "parakeet":
+            from core.stt_parakeet import get_parakeet_stt
+            pk = get_parakeet_stt(lazy=True)
+            return pk.is_loaded() if pk else False
+        return self._tiny_model is not None
+
     def _preprocess_audio(self, wav_bytes: bytes) -> bytes:
         """Lightweight denoising + normalization before STT.
         Returns processed WAV bytes."""
@@ -257,28 +281,14 @@ class STTEngine:
             speech_dur,
         )
 
-        # Short speech (< 1.5s true speech) → Whisper tiny for instant reflex
-        if speech_dur < 1.5:
-            return self._fallback_whisper(audio, wav_bytes, speech_dur, start, on_segment)
-
         # ── Parakeet path (primary when configured) ──
         if STT_PROVIDER == "parakeet":
             from core.stt_parakeet import get_parakeet_stt
 
-            # Health check may not have completed yet — use Whisper for now
-            if not hasattr(self, '_parakeet_healthy'):
-                return self._fallback_whisper(audio, wav_bytes, duration, start, on_segment)
-
-            if not self._parakeet_healthy:
-                logger.warning(f"Parakeet unhealthy ({self._parakeet_health_reason}) — falling back to Whisper")
-                return self._fallback_whisper(audio, wav_bytes, duration, start, on_segment)
-
             pk = get_parakeet_stt(lazy=True)
             if not pk.is_loaded():
-                # First long command: load Parakeet in background, use Whisper now
-                logger.info("Parakeet cached but not loaded — pre-warming for next command")
-                threading.Thread(target=pk._load_model, daemon=True).start()
-                return self._fallback_whisper(audio, wav_bytes, duration, start, on_segment)
+                logger.warning("Parakeet not loaded yet — blocking load")
+                pk._load_model()
 
             last_error = None
             for attempt in range(1, PARAKEET_RETRIES + 1):
@@ -298,9 +308,13 @@ class STTEngine:
                     if attempt < PARAKEET_RETRIES:
                         time.sleep(0.5)
 
-            logger.warning(f"Parakeet failed after {PARAKEET_RETRIES} attempts — falling back to Whisper")
-            return self._fallback_whisper(audio, wav_bytes, duration, start, on_segment)
+            logger.warning(f"Parakeet failed after {PARAKEET_RETRIES} attempts — returning error")
+            return STTResult(text="", words=[], confidence=0.0,
+                             low_confidence=True, low_conf_words=[],
+                             model_used="parakeet", duration=time.time() - start,
+                             error=f"Parakeet failed: {last_error}")
 
+        # ── Whisper path (primary when not parakeet) ──
         return self._fallback_whisper(audio, wav_bytes, duration, start, on_segment)
 
     def _fallback_whisper(self, audio, wav_bytes: bytes, duration: float, start: float,

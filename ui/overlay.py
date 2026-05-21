@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 class State(Enum):
     IDLE = "idle"
+    LOADING = "loading"
     LISTENING = "listening"
     THINKING = "thinking"
     EXECUTING = "executing"
@@ -37,6 +38,7 @@ class State(Enum):
 
 STATE_CONFIG = {
     State.IDLE: {"icon": "O", "text": "JARVIS ready", "color": "#888888"},
+    State.LOADING: {"icon": "...", "text": "Loading speech recognition...", "color": "#555555"},
     State.LISTENING: {"icon": "*", "text": "Listening...", "color": "#4CAF50"},
     State.THINKING: {"icon": "...", "text": "Thinking...", "color": "#2196F3"},
     State.EXECUTING: {"icon": ">", "text": "Executing...", "color": "#FF9800"},
@@ -51,6 +53,7 @@ class Overlay:
     def __init__(self, wake_callback: Optional[Callable] = None):
         self.current_state = State.IDLE
         self.detail = ""
+        self._fullscreen = False
         self.clients = set()
         self.loop = asyncio.new_event_loop()
         self._ready = threading.Event()
@@ -64,15 +67,20 @@ class Overlay:
         self._stop_signal = False
         self._wake_callback = wake_callback
         self._oww_model = None
+        self._ws_port = 9223
         atexit.register(self.stop)
 
     async def _run_wake_word(self):
         """Wake word detection in the same async loop as the WS server."""
         try:
+            # Suppress noisy tflite import warning from openwakeword
+            logging.getLogger("root").setLevel(logging.ERROR)
             from openwakeword.model import Model
             import openwakeword
-            openwakeword.utils.download_models()
+            # Only download the models we actually need (skip the other 8)
+            openwakeword.utils.download_models(model_names=["hey_jarvis"])
             self._oww_model = Model(wakeword_models=["hey_jarvis"])
+            logging.getLogger("root").setLevel(logging.WARNING)
             logger.info("openWakeWord ready in overlay loop.")
         except Exception as e:
             logger.warning(f"openWakeWord in overlay failed: {e}")
@@ -109,24 +117,31 @@ class Overlay:
 
     async def _send_state(self, websocket):
         try:
-            # We must assume fullscreen=True on initial connect if state is IDLE/THINKING
-            # to prevent the UI from shrinking immediately.
-            is_startup = not self._first_wake_done
             await websocket.send(json.dumps({
                 "type": "state",
                 "state": self.current_state.name,
                 "message": self.detail,
-                "fullscreen": is_startup
+                "fullscreen": self._fullscreen
             }))
         except Exception:
             pass
 
     async def _run_server(self):
-        async with websockets.serve(self._ws_handler, "127.0.0.1", 9223):
-            self._ready.set()
-            # Run wake word detection as a concurrent task in the same event loop
-            wake_task = asyncio.create_task(self._run_wake_word())
-            await asyncio.gather(asyncio.Future(), wake_task)
+        port = 9223
+        for attempt in range(3):
+            try:
+                async with websockets.serve(self._ws_handler, "127.0.0.1", port):
+                    self._ws_port = port
+                    self._ready.set()
+                    logger.info(f"HUD WebSocket server on 127.0.0.1:{port}")
+                    wake_task = asyncio.create_task(self._run_wake_word())
+                    await asyncio.gather(asyncio.Future(), wake_task)
+            except OSError as e:
+                if "10048" in str(e) and attempt < 2:
+                    logger.warning(f"Port {port} in use, trying {port+1}...")
+                    port += 1
+                    continue
+                raise
 
     def _start_server(self):
         asyncio.set_event_loop(self.loop)
@@ -174,8 +189,8 @@ class Overlay:
         
         logger.info(f"Launching Electron HUD with: {cmd}")
 
-        # Pass parent PID so Electron can self-terminate if Python dies
-        cmd = cmd + [f"--parent-pid={os.getpid()}"]
+        # Pass parent PID and WS port so Electron can self-terminate if Python dies and connect to the right port
+        cmd = cmd + [f"--parent-pid={os.getpid()}", f"--ws-port={self._ws_port}"]
 
         try:
             creation_flags = 0
@@ -249,6 +264,22 @@ class Overlay:
         if self.loop.is_running():
             asyncio.run_coroutine_threadsafe(broadcast(), self.loop)
 
+    def send_caption(self, text: str, is_final: bool = False):
+        """Send interim/final caption text to HUD for live transcript."""
+        async def broadcast():
+            msg = json.dumps({
+                "type": "caption",
+                "text": text[:120],
+                "final": is_final,
+            })
+            for client in list(self.clients):
+                try:
+                    await client.send(msg)
+                except Exception:
+                    self.clients.discard(client)
+        if self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(broadcast(), self.loop)
+
     def send_teach_step(self, step_num: int, total: int, action: str, target: str):
         """Send live teach capture progress to HUD."""
         async def broadcast():
@@ -300,8 +331,12 @@ class Overlay:
     def set_state(self, state: State, detail: str = "", fullscreen: bool = False):
         self.current_state = state
         self.detail = detail
+        self._fullscreen = fullscreen
         if self.root:
-            self.root.after(0, lambda: self._update_tk_fallback(state, detail))
+            try:
+                self.root.after_idle(lambda: self._update_tk_fallback(state, detail))
+            except RuntimeError:
+                pass
 
         async def broadcast():
             msg = json.dumps({

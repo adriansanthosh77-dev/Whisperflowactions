@@ -23,7 +23,7 @@ import rapidfuzz
 import requests
 from typing import Generator, Optional
 from core.semantic_matcher import semantic_match
-from models.intent_schema import IntentResult, Context
+from models.intent_schema import IntentResult, IntentType, Context
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +181,7 @@ def _apply_context(result: IntentResult, context) -> IntentResult:
         if op in ("media_play_pause", "media_next", "media_previous"):
             action_word = op.replace("media_", "").replace("_", " ")
             return IntentResult(
-                "browser_action", "browser", "",
+                IntentType.BROWSER_ACTION, "browser", "",
                 {"action": "click", "target": action_word, "goal": f"Click the {action_word} button"},
                 result.confidence, result.raw_text,
             )
@@ -192,7 +192,7 @@ def _apply_context(result: IntentResult, context) -> IntentResult:
         if op in ("scroll_down", "scroll_up"):
             direction = "down" if "down" in op else "up"
             return IntentResult(
-                "browser_action", "browser", "",
+                IntentType.BROWSER_ACTION, "browser", "",
                 {"action": "scroll", "direction": direction, "goal": f"Scroll {direction}"},
                 result.confidence, result.raw_text,
             )
@@ -252,8 +252,13 @@ def _build_user_message(text: str, context: Context) -> str:
 
 
 def _parse_step(raw: dict) -> IntentResult:
+    raw_intent = raw.get("intent", "unknown")
+    try:
+        intent = IntentType(raw_intent)
+    except ValueError:
+        intent = IntentType.UNKNOWN
     return IntentResult(
-        intent=raw.get("intent", "unknown"),
+        intent=intent,
         app=raw.get("app", "unknown"),
         target=raw.get("target", ""),
         data=raw.get("data", {}),
@@ -275,25 +280,23 @@ def _fast_plan(text: str) -> list[IntentResult]:
         return []
 
     raw = text.strip()
-    t = raw.lower().strip().strip(".?!")
+    t = raw.lower().strip().strip(".?!,")
     if not t:
         return []
 
-        return results
-
     # --- 0. DICTATION MODE VOICE TRIGGERS ---
     if t in ("start dictation", "begin dictation", "dictation mode"):
-        return [IntentResult("dictation_mode", "pc", "", {"operation": "start", "safety_level": "safe"}, 0.99, raw)]
+        return [IntentResult(IntentType.DICTATION_MODE, "pc", "", {"operation": "start", "safety_level": "safe"}, 0.99, raw)]
 
     if t in ("stop dictation", "end dictation", "exit dictation"):
-        return [IntentResult("dictation_mode", "pc", "", {"operation": "stop", "safety_level": "safe"}, 0.99, raw)]
+        return [IntentResult(IntentType.DICTATION_MODE, "pc", "", {"operation": "stop", "safety_level": "safe"}, 0.99, raw)]
 
     dictate_in = _R["dictate_in"].match(raw)
     if dictate_in:
         app = dictate_in.group(1).strip().lower()
         return [
-            IntentResult("pc_action", "pc", app, {"operation": "launch_app", "app": app, "safety_level": "safe"}, 0.99, raw),
-            IntentResult("dictation_mode", "pc", "", {"operation": "start", "safety_level": "safe"}, 0.99, raw),
+            IntentResult(IntentType.PC_ACTION, "pc", app, {"operation": "launch_app", "app": app, "safety_level": "safe"}, 0.99, raw),
+            IntentResult(IntentType.DICTATION_MODE, "pc", "", {"operation": "start", "safety_level": "safe"}, 0.99, raw),
         ]
 
     # --- 1. TEACH MODE VOICE TRIGGERS ---
@@ -302,26 +305,31 @@ def _fast_plan(text: str) -> list[IntentResult]:
 
     if t in ("record this", "start recording", "teach mode", "watch me"):
         msg = tm.start_recording()
-        return [IntentResult("chat_reflex", "pc", "", {"mode": "teach", "text": msg, "safety_level": "safe"}, 0.99, raw)]
+        return [IntentResult(IntentType.CHAT_REFLEX, "pc", "", {"mode": "teach", "text": msg, "safety_level": "safe"}, 0.99, raw)]
 
     if t in ("stop recording", "done recording", "that's it", "save recording"):
         result = tm.stop_recording()
         msg = f"Captured {result['count']} steps. Say 'save as [name]' to name this workflow."
-        return [IntentResult("chat_reflex", "pc", "", {"mode": "teach_save_prompt", "text": msg, "steps": result['steps'], "safety_level": "safe"}, 0.99, raw)]
+        return [IntentResult(IntentType.CHAT_REFLEX, "pc", "", {"mode": "teach_save_prompt", "text": msg, "steps": result['steps'], "safety_level": "safe"}, 0.99, raw)]
 
     save_match = _R["save_as"].match(raw)
     if save_match:
         trigger_name = save_match.group(1).strip()
         msg = tm.save_manual_workflow(trigger_name, tm.recorded_steps if tm.recorded_steps else [])
-        return [IntentResult("chat_reflex", "pc", "", {"mode": "teach_saved", "text": msg, "safety_level": "safe"}, 0.99, raw)]
+        return [IntentResult(IntentType.CHAT_REFLEX, "pc", "", {"mode": "teach_saved", "text": msg, "safety_level": "safe"}, 0.99, raw)]
 
     # Check learned workflows
     workflow = tm.find_workflow(t)
     if workflow:
         results = []
         for step in workflow["steps"]:
+            _raw_intent = step.get("intent", "pc_action")
+            try:
+                _parsed_intent = IntentType(_raw_intent)
+            except ValueError:
+                _parsed_intent = IntentType.PC_ACTION
             results.append(IntentResult(
-                intent=step.get("intent", "pc_action"),
+                intent=_parsed_intent,
                 app=step.get("app", "pc"),
                 target=step.get("target", ""),
                 data=step.get("data", {}),
@@ -341,7 +349,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if app not in ("window", "app", "tab"):
             return [
                 IntentResult(
-                    "pc_action", "pc", app,
+                    IntentType.PC_ACTION, "pc", app,
                     {"operation": "switch_window", "target": app, "safety_level": "safe"},
                     0.96, raw,
                 )
@@ -355,7 +363,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         content = dictation_match.group(1).strip()
         return [
             IntentResult(
-                "pc_action", "pc", "",
+                IntentType.PC_ACTION, "pc", "",
                 {"operation": "type", "text": content, "safety_level": "safe"},
                 0.98, raw,
             )
@@ -364,7 +372,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
     # Pattern: "summarize this", "give me a summary"
     if "summarize" in t or "summary" in t:
         return [
-            IntentResult("summarize", "browser", "current_page", {"style": "bullet"}, 0.95, raw)
+            IntentResult(IntentType.SUMMARIZE, "browser", "current_page", {"style": "bullet"}, 0.95, raw)
         ]
 
     # Pattern: "remind me in 10 minutes to check the oven"
@@ -383,7 +391,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
             delay = 60
         return [
             IntentResult(
-                "reminder", "pc", "",
+                IntentType.REMINDER, "pc", "",
                 {"text": text, "delay_seconds": delay, "safety_level": "safe"},
                 0.98, raw,
             )
@@ -396,7 +404,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         query = open_search.group(2).strip(" .")
         return [
             IntentResult(
-                "browser_action",
+                IntentType.BROWSER_ACTION,
                 app,
                 "",
                 {
@@ -423,7 +431,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         query = open_search.group(2).strip(" .")
         return [
             IntentResult(
-                "browser_action",
+                IntentType.BROWSER_ACTION,
                 app,
                 "",
                 {
@@ -442,7 +450,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         text_to_find = find_page_match.group(1).strip(" .")
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 text_to_find,
                 {"operation": "find_on_page", "text": text_to_find, "safety_level": "safe"},
@@ -457,11 +465,22 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if len(query) > 2:
             return [
                 IntentResult(
-                    "pc_action", "pc", query,
+                    IntentType.PC_ACTION, "pc", query,
                     {"operation": "find_file", "query": query, "safety_level": "safe"},
                     0.92, raw,
                 )
             ]
+
+    # --- Memory search (before browser search patterns) ---
+    memory_triggers = {"search my memory", "search memory", "recall", "what do you know about me",
+                       "what do you remember", "what do you remember about me", "what have i done",
+                       "what did i do", "what did i do yesterday", "what did i do last week",
+                       "remember that", "what do you know"}
+    if t in memory_triggers:
+        scope = "yesterday" if "yesterday" in t else "last_week" if "last_week" in t else "all"
+        return [
+            IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": "search_memory", "safety_level": "safe", "scope": scope}, 0.96, raw),
+        ]
 
     plain_search = _R["plain_search"].match(raw)
     if plain_search:
@@ -471,7 +490,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
             app = _clean_app_name(app_suffix)
             return [
                 IntentResult(
-                    "browser_action", app, "",
+                    IntentType.BROWSER_ACTION, app, "",
                     {"goal": f"search for {query} on {app}", "action": "search", "query": query, "max_steps": 1},
                     0.95, raw,
                 )
@@ -481,14 +500,14 @@ def _fast_plan(text: str) -> list[IntentResult]:
         words = query.split()
         if len(words) == 1 and words[0] in ("youtube", "github", "reddit", "amazon"):
             app = words[0]
-            return [IntentResult("open_app", app, app, {}, 0.92, raw)]
+            return [IntentResult(IntentType.OPEN_APP, app, app, {}, 0.92, raw)]
 
         if len(words) > 1 and (words[0] in DESKTOP_APPS or words[0] in ("youtube", "github", "reddit", "amazon")):
             app = words[0]
             real_query = " ".join(words[1:])
             return [
                 IntentResult(
-                    "browser_action", app, "",
+                    IntentType.BROWSER_ACTION, app, "",
                     {"goal": f"search for {real_query} on {app}", "action": "search", "query": real_query, "max_steps": 1},
                     0.93, raw,
                 )
@@ -496,7 +515,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
 
         return [
             IntentResult(
-                "browser_action", "google", "",
+                IntentType.BROWSER_ACTION, "google", "",
                 {"goal": f"search for {query} on google", "action": "search", "query": query, "max_steps": 1},
                 0.95, raw,
             )
@@ -508,7 +527,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         target = ordinal_match.group(2).strip()
         return [
             IntentResult(
-                "browser_action", "current", "",
+                IntentType.BROWSER_ACTION, "current", "",
                 {"goal": f"click the {ordinal} {target}", "action": "click", "ordinal": ordinal, "target": target},
                 0.96, raw,
             )
@@ -522,7 +541,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         app = "whatsapp" if "whatsapp" in t else "gmail" if any(k in t for k in ["email", "mail", "gmail"]) else "whatsapp"
         return [
             IntentResult(
-                "send_message",
+                IntentType.SEND_MESSAGE,
                 app,
                 target,
                 {"message": message, "draft_only": verb != "send"},
@@ -544,7 +563,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if pattern.match(t):
             return [
                 IntentResult(
-                    "chat",
+                    IntentType.CHAT,
                     "jarvis",
                     "",
                     {"topic": topic, "response_style": "concise"},
@@ -561,7 +580,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         mode = "reply" if "reply" in trigger or "back" in trigger else "correct" if "correct" in trigger else "draft"
         return [
             IntentResult(
-                "chat_reflex",
+                IntentType.CHAT_REFLEX,
                 "pc",
                 "",
                 {"mode": mode, "text": content, "safety_level": "safe"},
@@ -668,6 +687,31 @@ def _fast_plan(text: str) -> list[IntentResult]:
         "open yahoo": ("launch_app", {"app": "", "url": "https://yahoo.com"}),
         "open bing": ("launch_app", {"app": "", "url": "https://bing.com"}),
         "open duckduckgo": ("launch_app", {"app": "", "url": "https://duckduckgo.com"}),
+        "open drive": ("launch_app", {"app": "", "url": "https://drive.google.com"}),
+        "open google drive": ("launch_app", {"app": "", "url": "https://drive.google.com"}),
+        "open meet": ("launch_app", {"app": "", "url": "https://meet.google.com"}),
+        "open google meet": ("launch_app", {"app": "", "url": "https://meet.google.com"}),
+        "open photos web": ("launch_app", {"app": "", "url": "https://photos.google.com"}),
+        "open deepseek": ("launch_app", {"app": "", "url": "https://chat.deepseek.com"}),
+        "open canva": ("launch_app", {"app": "", "url": "https://canva.com"}),
+        "open grok": ("launch_app", {"app": "", "url": "https://x.com/i/grok"}),
+        "open suno": ("launch_app", {"app": "", "url": "https://suno.com"}),
+        "open notebook lm": ("launch_app", {"app": "", "url": "https://notebooklm.google.com"}),
+        "open notebooklm": ("launch_app", {"app": "", "url": "https://notebooklm.google.com"}),
+        "open eleven labs": ("launch_app", {"app": "", "url": "https://elevenlabs.io"}),
+        "open hugging face": ("launch_app", {"app": "", "url": "https://huggingface.co"}),
+        "open grammarly": ("launch_app", {"app": "", "url": "https://grammarly.com"}),
+        "open replit": ("launch_app", {"app": "", "url": "https://replit.com"}),
+        "open cursor": ("launch_app", {"app": "", "url": "https://cursor.sh"}),
+        "open google maps": ("launch_app", {"app": "", "url": "https://maps.google.com"}),
+        "open google news": ("launch_app", {"app": "", "url": "https://news.google.com"}),
+        "open google translate": ("launch_app", {"app": "", "url": "https://translate.google.com"}),
+        "open google calendar": ("launch_app", {"app": "", "url": "https://calendar.google.com"}),
+        "open google docs": ("launch_app", {"app": "", "url": "https://docs.google.com"}),
+        "open google sheets": ("launch_app", {"app": "", "url": "https://sheets.google.com"}),
+        "open google slides": ("launch_app", {"app": "", "url": "https://slides.google.com"}),
+        "open yahoo mail": ("launch_app", {"app": "", "url": "https://mail.yahoo.com"}),
+        "open proton mail": ("launch_app", {"app": "", "url": "https://mail.proton.me"}),
 
         # --- Media & Sound ---
         "play": ("media_play_pause", {}),
@@ -707,6 +751,15 @@ def _fast_plan(text: str) -> list[IntentResult]:
         "search on page": ("find_on_page", {}),
         "bold": ("text_bold", {}),
         "italic": ("text_italic", {}),
+        "underline": ("text_underline", {}),
+        "strikethrough": ("text_strikethrough", {}),
+        "highlight": ("text_highlight", {}),
+        "cut": ("cut", {}),
+        "cut that": ("cut", {}),
+        "indent": ("indent", {}),
+        "outdent": ("outdent", {}),
+        "bullet list": ("insert_bullet_list", {}),
+        "numbered list": ("insert_numbered_list", {}),
 
         # --- App Launchers (Instant) ---
         "open discord": ("launch_app", {"app": "discord"}),
@@ -826,6 +879,18 @@ def _fast_plan(text: str) -> list[IntentResult]:
         "focus mode": ("toggle_focus_assist", {}),
         "do not disturb": ("toggle_focus_assist", {}),
 
+        # --- Accessibility ---
+        "magnifier": ("launch_app", {"app": "magnify"}),
+        "narrator": ("launch_app", {"app": "narrator"}),
+        "onscreen keyboard": ("launch_app", {"app": "osk"}),
+        "snipping tool": ("launch_app", {"app": "snippingtool"}),
+        "snipping": ("launch_app", {"app": "snippingtool"}),
+        "sound mixer": ("launch_app", {"app": "sndvol"}),
+        "volume mixer": ("launch_app", {"app": "sndvol"}),
+        "projector": ("launch_app", {"app": "Windows mobility center"}),
+        "second screen": ("launch_app", {"app": "Windows mobility center"}),
+        "connect display": ("launch_app", {"app": "ms-settings:connectabledevices:devicediscovery"}),
+
         # --- System Status (Premium) ---
         "check battery": ("get_battery_status", {}),
         "battery level": ("get_battery_status", {}),
@@ -836,24 +901,39 @@ def _fast_plan(text: str) -> list[IntentResult]:
         "how is the pc": ("get_system_health", {}),
         "system health": ("get_system_health", {}),
         "cpu usage": ("get_system_health", {}),
+
+        # --- Memory Search ---
+        "what did i do": ("search_memory", {"scope": "recent"}),
+        "what did i do yesterday": ("search_memory", {"scope": "yesterday"}),
+        "what did i do last week": ("search_memory", {"scope": "last_week"}),
+        "search my memory": ("search_memory", {"scope": "all"}),
+        "search memory": ("search_memory", {"scope": "all"}),
+        "remember that": ("search_memory", {"scope": "all"}),
+        "what do you remember": ("search_memory", {"scope": "all"}),
+        "what do you know about me": ("search_memory", {"scope": "all"}),
+        "recall": ("search_memory", {"scope": "all"}),
+        "what do you remember about me": ("search_memory", {"scope": "all"}),
+        "what have i done": ("search_memory", {"scope": "all"}),
     }
     def _reflex_result(operation: str, extra: dict, confidence: float) -> IntentResult:
         if operation == "browser_action":
             return IntentResult(
-                "browser_action",
+                IntentType.BROWSER_ACTION,
                 "browser",
                 "",
                 {"safety_level": "safe", **extra},
                 confidence,
                 raw,
+                requires_verification=False,
             )
         return IntentResult(
-            "pc_action",
+            IntentType.PC_ACTION,
             "pc",
             "",
             {"operation": operation, "safety_level": "safe", **extra},
             confidence,
             raw,
+            requires_verification=False,
         )
 
     if t in pc_reflexes:
@@ -874,12 +954,13 @@ def _fast_plan(text: str) -> list[IntentResult]:
     if t in learned:
         entry = learned[t].copy()
         operation = entry.pop("operation", "launch_app")
-        result = IntentResult("pc_action", "pc", "", {"operation": operation, "safety_level": "safe", **entry}, 0.95, raw)
+        result = IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": operation, "safety_level": "safe", **entry}, 0.95, raw, requires_verification=False)
         return [_apply_context(result, _CURRENT_CONTEXT)]
 
     unsupported_reflexes = {
         "pin tab", "mute tab", "unmute tab", "reader mode",
         "sleep", "restart", "shutdown",
+        "hibernate", "log off", "sign out",
     }
     if t in unsupported_reflexes:
         return []
@@ -906,12 +987,12 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if "." in app and not app.endswith(" "):
             return [
                 IntentResult(
-                    "open_app", app, app, {}, 0.96, raw,
+                    IntentType.OPEN_APP, app, app, {}, 0.96, raw,
                 )
             ]
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 app,
                 {"operation": "switch_window", "target": app, "safety_level": "safe"},
@@ -927,7 +1008,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if "." in app and not app.endswith(" "):
             return [
                 IntentResult(
-                    "open_app", app, app, {}, 0.96, raw,
+                    IntentType.OPEN_APP, app, app, {}, 0.96, raw,
                 )
             ]
         # Known common local executables
@@ -939,7 +1020,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if app in common_apps:
             return [
                 IntentResult(
-                    "pc_action",
+                    IntentType.PC_ACTION,
                     app,
                     app,
                     {"operation": "launch_app", "app": app, "safety_level": "safe"},
@@ -951,7 +1032,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
             # Fallback to Google Search if it's an unknown app/website
             return [
                 IntentResult(
-                    "browser_action", 
+                    IntentType.BROWSER_ACTION, 
                     "google", 
                     "",
                     {"goal": f"search for {app} on google", "action": "search", "query": app, "max_steps": 1},
@@ -972,7 +1053,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         operation = "open_file" if verb in ("open", "launch", "show") else "find_file"
         return [
             IntentResult(
-                "pc_action", "pc", target,
+                IntentType.PC_ACTION, "pc", target,
                 {"operation": operation, "path": target, "query": target, "safety_level": "safe"},
                 0.98, raw,
             )
@@ -981,13 +1062,13 @@ def _fast_plan(text: str) -> list[IntentResult]:
 
     screenshot_match = _R["screenshot"].match(raw)
     if screenshot_match:
-        return [IntentResult("pc_action", "pc", "", {"operation": "screenshot", "safety_level": "safe"}, 0.95, raw)]
+        return [IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": "screenshot", "safety_level": "safe"}, 0.95, raw)]
 
     download_match = _R["download"].match(raw)
     if download_match:
         return [
             IntentResult(
-                "browser_action",
+                IntentType.BROWSER_ACTION,
                 "browser",
                 "",
                 {"goal": "download the item", "action": "auto", "max_steps": 3},
@@ -1001,7 +1082,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         folder = paste_folder_match.group(1).strip()
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 folder,
                 {"operation": "paste", "path": folder, "safety_level": "safe"},
@@ -1015,7 +1096,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         text_to_paste = (paste_match.group(1) or "").strip()
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 text_to_paste,
                 {"operation": "paste", "text": text_to_paste, "safety_level": "safe"},
@@ -1029,7 +1110,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         text_to_copy = (copy_match.group(1) or "").strip()
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 text_to_copy,
                 {"operation": "copy", "text": text_to_copy, "safety_level": "safe"},
@@ -1050,7 +1131,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
             new_name = rename_match.group(1).strip(" .")
         return [
             IntentResult(
-                "pc_action", "pc", new_name,
+                IntentType.PC_ACTION, "pc", new_name,
                 {
                     "operation": "rename_file",
                     "new_name": new_name,
@@ -1063,11 +1144,11 @@ def _fast_plan(text: str) -> list[IntentResult]:
 
     vision_match = _R["describe_screen"].match(raw)
     if vision_match:
-        return [IntentResult("describe_screen", "pc", "", {"query": "describe the whole screen"}, 0.98, raw)]
+        return [IntentResult(IntentType.DESCRIBE_SCREEN, "pc", "", {"query": "describe the whole screen"}, 0.98, raw)]
 
     switch_match = _R["switch_generic"].match(raw)
     if switch_match:
-        return [IntentResult("pc_action", "pc", "", {"operation": "switch_window", "safety_level": "safe"}, 0.94, raw)]
+        return [IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": "switch_window", "safety_level": "safe"}, 0.94, raw)]
 
     guarded_match = _R["guarded"].match(raw)
     if guarded_match:
@@ -1077,7 +1158,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         safety = "forbidden" if operation in ("shell", "install") else "confirm"
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 target,
                 {
@@ -1095,7 +1176,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
     if open_it_match:
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 "",
                 {"operation": "open_file", "path": "screenshot.png", "safety_level": "safe"},
@@ -1110,7 +1191,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if app in DESKTOP_APPS:
             return [
                 IntentResult(
-                    "pc_action",
+                    IntentType.PC_ACTION,
                     app,
                     app,
                     {"operation": "launch_app", "app": app, "safety_level": "safe"},
@@ -1118,14 +1199,14 @@ def _fast_plan(text: str) -> list[IntentResult]:
                     raw,
                 )
             ]
-        return [IntentResult("open_app", app, app, {}, 0.98, raw)]
+        return [IntentResult(IntentType.OPEN_APP, app, app, {}, 0.98, raw)]
 
     type_match = _R["type_only"].match(raw)
     if type_match:
         value = type_match.group(1).strip()
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 "",
                 {"operation": "type", "text": value, "safety_level": "safe"},
@@ -1141,7 +1222,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         if target.lower() not in key_targets:
             return [
                 IntentResult(
-                    "browser_action",
+                    IntentType.BROWSER_ACTION,
                     "browser",
                     "",
                     {"goal": f"click {target}", "action": "click", "labels": [target], "max_steps": 1},
@@ -1162,7 +1243,7 @@ def _fast_plan(text: str) -> list[IntentResult]:
         key = key_aliases[t]
         return [
             IntentResult(
-                "pc_action",
+                IntentType.PC_ACTION,
                 "pc",
                 "",
                 {"operation": "press", "key": key, "safety_level": "safe"},
@@ -1303,8 +1384,8 @@ class Planner:
         dictate_in = re.match(r'^dictate\s+in\s+([a-zA-Z0-9\s]{2,20})$', text.strip(), re.I)
         if dictate_in:
             app = dictate_in.group(1).strip().lower()
-            yield IntentResult("pc_action", app, app, {"operation": "launch_app", "app": app, "safety_level": "safe"}, 0.99, text)
-            yield IntentResult("dictation_mode", "pc", "", {"operation": "start", "safety_level": "safe"}, 0.99, text)
+            yield IntentResult(IntentType.PC_ACTION, app, app, {"operation": "launch_app", "app": app, "safety_level": "safe"}, 0.99, text)
+            yield IntentResult(IntentType.DICTATION_MODE, "pc", "", {"operation": "start", "safety_level": "safe"}, 0.99, text)
             return
 
         # Handles "type [text]" AND "type [text] in [app]"
@@ -1322,7 +1403,7 @@ class Planner:
 
             if app and is_valid_app:
                 # 1. Switch to the app
-                yield IntentResult("pc_action", app, app, {"operation": "launch_app", "app": app, "safety_level": "safe"}, 0.99, text)
+                yield IntentResult(IntentType.PC_ACTION, app, app, {"operation": "launch_app", "app": app, "safety_level": "safe"}, 0.99, text)
                 
                 # 2. Check TeachMode for a focus workflow (e.g. user taught JARVIS where to click)
                 from core.teach_mode import get_teach_mode
@@ -1332,8 +1413,13 @@ class Planner:
                 if focus_workflow:
                     logger.info(f"Found taught focus workflow for '{app}'. Executing clicks before typing.")
                     for step in focus_workflow["steps"]:
+                        _raw_intent = step.get("intent", "pc_action")
+                        try:
+                            _parsed_intent = IntentType(_raw_intent)
+                        except ValueError:
+                            _parsed_intent = IntentType.PC_ACTION
                         yield IntentResult(
-                            intent=step.get("intent", "pc_action"),
+                            intent=_parsed_intent,
                             app=step.get("app", "pc"),
                             target=step.get("target", ""),
                             data=step.get("data", {}),
@@ -1344,7 +1430,7 @@ class Planner:
                     logger.info(f"No taught focus workflow found for '{app}'. Assuming app auto-focuses the text box.")
 
             # 3. Type the text
-            yield IntentResult("pc_action", "pc", "", {"operation": "type", "text": content, "safety_level": "safe"}, 0.99, text)
+            yield IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": "type", "text": content, "safety_level": "safe"}, 0.99, text)
             return
 
         # ── STEP 1: PYTHON SPLITTER (Direct Logic) ──
@@ -1401,7 +1487,7 @@ class Planner:
                 
                 base_url = site_urls.get(site, "https://www.google.com/search?q=")
                 url = f"{base_url}{requests.utils.quote(query)}"
-                yield IntentResult("browser_action", "browser", url, {"action": "navigate", "url": url, "goal": f"{cmd} directly"}, 0.98, cmd)
+                yield IntentResult(IntentType.BROWSER_ACTION, "browser", url, {"action": "navigate", "url": url, "goal": f"{cmd} directly"}, 0.98, cmd)
                 continue
 
             # ── STEP 1.5: FAST REFLEX CHECK (Pure Python, No AI) ──
@@ -1421,7 +1507,7 @@ class Planner:
                 if os.getenv("JARVIS_INTERACTIVE", "false").lower() == "true":
                     # Step A: Visibility Decision (If browser was already selected)
                     if "BROWSER_SELECTED" in cmd and "VISIBILITY_SELECTED" not in cmd:
-                        yield IntentResult("chat_reflex", "pc", "", {
+                        yield IntentResult(IntentType.CHAT_REFLEX, "pc", "", {
                             "mode": "decision_prompt", 
                             "text": "How should I run the browser?",
                             "options": ["Stealth Mode (Background)", "Watch Jarvis (Visual)"],
@@ -1432,7 +1518,7 @@ class Planner:
 
                     # Step B: Brain Decision (If no choice made yet)
                     if "BROWSER_SELECTED" not in cmd and "USE_API" not in cmd and "USE_LOCAL" not in cmd:
-                        yield IntentResult("chat_reflex", "pc", "", {
+                        yield IntentResult(IntentType.CHAT_REFLEX, "pc", "", {
                             "mode": "decision_prompt", 
                             "text": f"I've detected a {task_type} task. How should I handle it?",
                             "options": ["Local (Free/Offline)", "API (Fast/Premium)", "Browser (Free/Automation)"],
@@ -1514,14 +1600,14 @@ class Planner:
                     target_url = urls.get(model_id, f"https://www.google.com/search?q={model_id}")
                     
                     logger.info(f"Executing Multi-Step Browser AI Automation for {model_id}...")
-                    yield IntentResult("browser_action", "browser", target_url, {"action": "navigate", "url": target_url}, 1.0, cmd)
-                    yield IntentResult("pc_action", "pc", "", {"operation": "wait", "seconds": 4}, 1.0, cmd)
+                    yield IntentResult(IntentType.BROWSER_ACTION, "browser", target_url, {"action": "navigate", "url": target_url}, 1.0, cmd)
+                    yield IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": "wait", "seconds": 4}, 1.0, cmd)
                     # For more complex 'Manus-like' autonomous interaction, we trigger the agent loop
-                    yield IntentResult("browser_action", "browser", "", {"action": "agent_loop", "goal": f"Find the chat input box, type '{cmd}', and press enter."}, 1.0, cmd)
+                    yield IntentResult(IntentType.BROWSER_ACTION, "browser", "", {"action": "agent_loop", "goal": f"Find the chat input box, type '{cmd}', and press enter."}, 1.0, cmd)
                     continue
                 elif brain_response:
                     # If brain returned a text answer (like a script or email draft) or a hardware warning
-                    yield IntentResult("chat_reflex", "pc", "", {"mode": "answer", "text": brain_response}, 1.0, cmd)
+                    yield IntentResult(IntentType.CHAT_REFLEX, "pc", "", {"mode": "answer", "text": brain_response}, 1.0, cmd)
                     continue
 
             # ── STEP 3: FAST REFLEX CHECK (Pure Python, No AI) ──
@@ -1533,7 +1619,7 @@ class Planner:
 
             # ── STEP 3: SMART FALLBACK (Pure Python, No AI) ──
             fallback_steps = list(self._smart_fallback(cmd))
-            if fallback_steps and fallback_steps[0].intent != "unknown":
+            if fallback_steps and fallback_steps[0].intent != IntentType.UNKNOWN:
                 logger.info(f"Smart fallback matched: {cmd}")
                 yield from fallback_steps
                 continue
@@ -1553,7 +1639,7 @@ class Planner:
                     # No AI available - offer to learn
                     logger.info(f"No match and no AI for: '{cmd}' - suggesting teach mode")
                     yield IntentResult(
-                        "chat_reflex", "pc", "",
+                        IntentType.CHAT_REFLEX, "pc", "",
                         {"mode": "teach_prompt", "text": f"I don't know '{cmd}' yet. You can teach me!", "safety_level": "safe"},
                         0.5, cmd,
                     )
@@ -1578,10 +1664,10 @@ class Planner:
             # If it looks like a URL
             if '.' in target and ' ' not in target:
                 url = target if target.startswith('http') else f"https://{target}"
-                yield IntentResult("pc_action", "pc", target, {"operation": "launch_app", "app": "", "url": url, "safety_level": "safe"}, 0.90, raw)
+                yield IntentResult(IntentType.PC_ACTION, "pc", target, {"operation": "launch_app", "app": "", "url": url, "safety_level": "safe"}, 0.90, raw)
                 return
             # Otherwise treat as an app name
-            yield IntentResult("pc_action", target, target, {"operation": "launch_app", "app": target, "safety_level": "safe"}, 0.85, raw)
+            yield IntentResult(IntentType.PC_ACTION, target, target, {"operation": "launch_app", "app": target, "safety_level": "safe"}, 0.85, raw)
             return
 
         # ── "Open X Folder/File" ──
@@ -1598,28 +1684,28 @@ class Planner:
                 "desktop": "shell:Desktop",
             }
             path = shell_map.get(target, target)
-            yield IntentResult("pc_action", "pc", target, {"operation": "launch_app", "app": "explorer", "args": path, "safety_level": "safe"}, 0.95, raw)
+            yield IntentResult(IntentType.PC_ACTION, "pc", target, {"operation": "launch_app", "app": "explorer", "args": path, "safety_level": "safe"}, 0.95, raw)
             return
 
         # ── "Search for X" / "Google X" / "Look up X" (Default to Google) ──
         search_match = re.match(r'^(?:search|google|look up|find|search for|google for)\s+(.+)$', t, re.I)
         if search_match:
             query = search_match.group(1).strip()
-            yield IntentResult("browser_action", "google", query, {"action": "search", "query": query, "goal": f"search for {query}"}, 0.90, raw)
+            yield IntentResult(IntentType.BROWSER_ACTION, "google", query, {"action": "search", "query": query, "goal": f"search for {query}"}, 0.90, raw)
             return
 
         # ── "Click X" / "Press X" / "Select X" ──
         click_match = re.match(r'^(?:click|press|tap|select|hit)\s+(?:the\s+|on\s+)?(.+)$', t, re.I)
         if click_match:
             target = click_match.group(1).strip()
-            yield IntentResult("browser_action", "browser", target, {"action": "click", "target": target, "goal": f"click {target}"}, 0.85, raw)
+            yield IntentResult(IntentType.BROWSER_ACTION, "browser", target, {"action": "click", "target": target, "goal": f"click {target}"}, 0.85, raw)
             return
 
         # ── "Type X" / "Enter X" ──
         type_match = re.match(r'^(?:type|enter|input)\s+(.+)$', t, re.I)
         if type_match:
             content = type_match.group(1).strip()
-            yield IntentResult("pc_action", "pc", "", {"operation": "type", "text": content, "safety_level": "safe"}, 0.85, raw)
+            yield IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": "type", "text": content, "safety_level": "safe"}, 0.85, raw)
             return
 
         # ── "Send message" / "Text someone" ──
@@ -1627,12 +1713,12 @@ class Planner:
         if msg_match:
             content = msg_match.group(1).strip()
             app = "whatsapp" if "whatsapp" in t else "gmail"
-            yield IntentResult("send_message", app, "", {"message": content}, 0.70, raw)
+            yield IntentResult(IntentType.SEND_MESSAGE, app, "", {"message": content}, 0.70, raw)
             return
 
         # ── "Summarize" / "Summary" ──
         if "summarize" in t or "summary" in t:
-            yield IntentResult("summarize", "browser", "current_page", {"style": "bullet"}, 0.80, raw)
+            yield IntentResult(IntentType.SUMMARIZE, "browser", "current_page", {"style": "bullet"}, 0.80, raw)
             return
 
         # ── "Go to X" in browser (URL-like) ──
@@ -1640,8 +1726,8 @@ class Planner:
         if goto_match:
             target = goto_match.group(1).strip()
             url = target if target.startswith('http') else f"https://{target}"
-            yield IntentResult("browser_action", "browser", target, {"action": "navigate", "url": url, "goal": f"go to {target}"}, 0.85, raw)
+            yield IntentResult(IntentType.BROWSER_ACTION, "browser", target, {"action": "navigate", "url": url, "goal": f"go to {target}"}, 0.85, raw)
             return
 
         # ── Nothing matched - offer to learn ──
-        yield IntentResult("unknown", "unknown", "", {"text": f"I don't recognize '{raw}'. Teach me!"}, 0.0, raw)
+        yield IntentResult(IntentType.UNKNOWN, "unknown", "", {"text": f"I don't recognize '{raw}'. Teach me!"}, 0.0, raw)
