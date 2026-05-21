@@ -251,40 +251,62 @@ class STTEngine:
         if not wav_bytes:
             return None
 
-        # Apply audio preprocessing (noise gate + normalization)
-        wav_bytes = self._preprocess_audio(wav_bytes)
-        t_preprocess = time.time()
+        # For Parakeet: skip preprocessing — model does its own internal normalization
+        # Clipping from peak normalization destroys quiet speech accuracy
+        if STT_PROVIDER == "parakeet":
+            parakeet_wav = wav_bytes
+            t_preprocess = time.time()
 
-        # Keep preprocessed (untrimmed) audio for Parakeet — it needs silence context
-        parakeet_wav = wav_bytes
+            # Still trim to check speech duration
+            from core.stt_parakeet import trim_silence
+            _, speech_dur = trim_silence(wav_bytes)
+            t_trim = time.time()
+            if speech_dur <= 0:
+                return None
+            if speech_dur < MIN_STT_SPEECH_SECONDS:
+                logger.info(
+                    "STT skipped: speech %.2fs below minimum %.2fs",
+                    speech_dur,
+                    MIN_STT_SPEECH_SECONDS,
+                )
+                return None
+            duration = speech_dur
 
-        # Trim leading/trailing silence to get true speech duration
-        from core.stt_parakeet import trim_silence
-        wav_bytes, speech_dur = trim_silence(wav_bytes)
-        t_trim = time.time()
-        if speech_dur <= 0:
-            return None
-        if speech_dur < MIN_STT_SPEECH_SECONDS:
             logger.info(
-                "STT skipped: speech %.2fs below minimum %.2fs",
+                "STT prep: trim=%.2fs speech=%.2fs",
+                t_trim - t_preprocess,
                 speech_dur,
-                MIN_STT_SPEECH_SECONDS,
             )
-            return None
-        duration = speech_dur
+        else:
+            # Whisper path: preprocess + trim
+            wav_bytes = self._preprocess_audio(wav_bytes)
+            t_preprocess = time.time()
 
-        # For Whisper: decode trimmed audio
-        audio = self._decode_audio(wav_bytes)
-        t_decode = time.time()
-        if audio is None or audio.size == 0:
-            return None
-        logger.info(
-            "STT prep: preprocess=%.2fs trim=%.2fs decode=%.2fs speech=%.2fs",
-            t_preprocess - start,
-            t_trim - t_preprocess,
-            t_decode - t_trim,
-            speech_dur,
-        )
+            from core.stt_parakeet import trim_silence
+            wav_bytes, speech_dur = trim_silence(wav_bytes)
+            t_trim = time.time()
+            if speech_dur <= 0:
+                return None
+            if speech_dur < MIN_STT_SPEECH_SECONDS:
+                logger.info(
+                    "STT skipped: speech %.2fs below minimum %.2fs",
+                    speech_dur,
+                    MIN_STT_SPEECH_SECONDS,
+                )
+                return None
+            duration = speech_dur
+
+            audio = self._decode_audio(wav_bytes)
+            t_decode = time.time()
+            if audio is None or audio.size == 0:
+                return None
+            logger.info(
+                "STT prep: preprocess=%.2fs trim=%.2fs decode=%.2fs speech=%.2fs",
+                t_preprocess - start,
+                t_trim - t_preprocess,
+                t_decode - t_trim,
+                speech_dur,
+            )
 
         # ── Parakeet path (primary when configured) ──
         if STT_PROVIDER == "parakeet":
