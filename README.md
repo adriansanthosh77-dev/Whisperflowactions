@@ -1,76 +1,91 @@
-# 🎙️ JARVIS: The Autonomous Voice Agent
-
-![JARVIS Hero](file:///C:/Users/cw_63/.gemini/antigravity/brain/eaf5e4cd-5630-407e-a7ac-dd3adc438c73/jarvis_hero_image_1778245655063.png)
+# JARVIS: The Autonomous Voice Agent
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Playwright](https://img.shields.io/badge/Framework-Playwright-green.svg)](https://playwright.dev/)
 
-**JARVIS** is a high-performance, autonomous desktop assistant that transforms natural speech into complex web actions. Unlike traditional voice assistants that only answer questions, JARVIS **executes** work by navigating, interacting, and verifying tasks across any web application.
+**JARVIS** is a high-performance, autonomous desktop assistant that transforms natural speech into complex actions. Unlike traditional voice assistants that only answer questions, JARVIS **executes** work by navigating, interacting, and verifying tasks across your desktop and browser.
 
 ---
 
-## 🚀 Key Features
+## Key Features
 
-### 🧠 Autonomous Browser Interaction
+### Autonomous Browser Interaction
 JARVIS doesn't just click buttons; it understands web interfaces.
 - **Smart Scrolling & Navigation**: Automatically finds elements below the fold or across multiple pages.
 - **Semantic DOM Targeting**: Prioritizes interactive elements based on visibility and importance.
 - **Element Stability**: Intelligent waits for animations and network hydration to prevent "ghost clicks."
 
-### 👁️ Vision-Augmented Reliability
-Powered by **GPT-4o-mini Vision** for near-human task verification.
-- **Goal Verification**: JARVIS captures screenshots to visually confirm if a task (e.g., "Message Sent") was actually completed.
-- **Autonomous Diagnosis**: If a task fails or gets blocked by a CAPTCHA, JARVIS analyzes the screen and explains *why* in plain English.
+### Vision-Verified Execution
+Screenshots confirm whether a task actually completed. If it fails, JARVIS diagnoses why and retries with a corrected approach.
 
-### 🔄 Self-Healing & Adaptive Memory
-- **Dynamic Re-Planning**: If an action fails, JARVIS automatically stops, re-scans the page, and generates a recovery plan.
-- **Experiential Learning**: Remembers successful selectors and strategies for your favorite sites, getting faster with every use.
+### Self-Healing & Re-Planning
+When a step fails mid-workflow, JARVIS stops, re-scans the page, and generates a recovery plan — no blind retries.
 
-### 🎙️ Premium Voice Interface
-- **Push-to-Talk (PTT)**: Low-latency interaction via `Ctrl+Space`. It stops listening the instant you release the key.
-- **Multimodal Planning**: Sends layout snapshots with voice intent for context-aware reasoning.
-- **Vocal Feedback (TTS)**: JARVIS talks back, announcing actions and results for an eyes-free experience.
+### Local Parakeet STT (Default)
+Fast, local speech-to-text using Microsoft's Parakeet (DirectML + ORT). No cloud dependency. Falls back to Whisper only on `--whisper` flag.
 
-### 👤 Multi-Expert Personas
-- **Save & Load Agents**: Create specialized experts (e.g., "Research Specialist", "Shopping Buddy") with custom instructions and switch between them via voice.
+### 260+ Reflexes
+Instant voice commands for:
+- **Window management**: minimize, maximize, snap, switch, close
+- **Browser control**: tabs, navigation, zoom, dev tools, bookmarks
+- **Media**: play/pause, volume, next/previous track
+- **Editing**: copy, paste, undo, redo, bold, italic, find
+- **App launchers**: open discord/spotify/vscode/terminal/notepad + 50+ web speed-dial sites
+- **System**: brightness, battery, time, date, IP, screen resolution, clipboard history
+- **Files**: open downloads/documents/pictures, find files, rename, delete
+- **Dictation**: start/stop dictation in any app
+- **Teach mode**: record and save multi-step workflows by demonstration
+
+### Teach Mode & Skill Learning
+Record a workflow once (e.g., "open Gmail, draft reply to Sarah, send"). JARVIS replays it on command. Repeated patterns auto-propose as reusable skills.
+
+### Multi-Agent Personas
+Save named agent configurations (custom prompt, model, provider). Switch between "Research Specialist", "Shopping Buddy", etc. by voice.
+
+### Cinematic HUD Overlay
+Tkinter-based overlay with state animations: LOADING, LISTENING, THINKING, EXECUTING, TEACHING, SUCCESS, ERROR, SPEAKING.
+
+### Memory & Context
+Long-term memory with embedding-based semantic recall. Remembers preferences, past results, and learned selectors across sessions.
+
+### Plugin System
+Drop `.py` files into `plugins/` to register new reflexes and operations without modifying core code.
 
 ---
 
-## 🛠️ How It Works
+## How It Works
 
-```mermaid
-graph TD
-    A[Voice Input] -->|PTT| B[Whisper STT]
-    B --> C{Context Collector}
-    C -->|DOM + Vision + History| D[Multimodal Planner]
-    D -->|Streaming Steps| E[Action Router]
-    E -->|Browser Executor| F[Dynamic Web Interaction]
-    F -->|Failure?| G[Self-Healing Recovery]
-    F -->|Success?| H[Vision Verification]
-    H --> I[Feedback & Learning]
+```
+Voice Input → Parakeet/Whisper STT → Intent Sequencer → Planner
+    ↓                                        ↓
+Action Router ──→ PC Executor (local apps, files, system)
+    │
+    ├──→ Browser Executor (CDP-based Chrome control)
+    │
+    ├──→ Vision Verification (screenshot + analysis)
+    │
+    └──→ Self-Healing Recovery (re-plan on failure)
 ```
 
 ---
 
-## 📥 Setup
+## Setup
 
 ### 1. Installation
-Clone the repository and run the automated setup:
 ```powershell
 .\setup.ps1
 ```
 
 ### 2. Configuration
-Edit your `.env` file with your preferences:
+Edit your `.env` file:
 ```env
 # Intelligence
 OPENAI_API_KEY=sk-...
 OPENAI_MODEL=gpt-4o-mini
 
-# Voice Settings
-WHISPER_LANGUAGE=auto   # Supports 50+ languages
-TTS_PROVIDER=local      # local | openai
+# Voice Settings (Parakeet is default)
+STT_PROVIDER=parakeet      # parakeet | whisper
+TTS_PROVIDER=local         # local | edge | kokoro
 
 # Persistence
 BROWSER_PROFILE_PATH=C:\Users\YourUser\AppData\Local\JARVIS\profile
@@ -83,25 +98,33 @@ python core\orchestrator.py
 
 ---
 
-## 🎮 Command Examples
+## Usage
+
+| Input | Action |
+|---|---|
+| Hold `Shift` | Push-to-talk |
+| `Ctrl+Shift+Space` | Text input mode |
+| `Esc` | Abort current action |
+| Say "start dictation" | Dictate into any text field |
+| Say "teach mode" | Record a multi-step workflow |
+
+### Example Commands
 - *"Open LinkedIn, search for AI Engineers in London, and summarize the first profile."*
 - *"Go to Amazon and find a mechanical keyboard under $100 with 4+ stars."*
 - *"Draft a professional reply to the last email from Sarah in Gmail."*
-- *"Save this agent as my Research Assistant."*
+- *"What time is it?"*
+- *"Open notepad"*
+- *"Volume up"*
 - *"Switch to Research Assistant and summarize this article."*
 
 ---
 
-## 🛡️ Safety & Privacy
-- **Emergency Stop**: Tap `Esc` at any time to instantly kill all autonomous actions.
-- **Confirmation Mode**: Sensitive actions (like sending messages) require voice or HUD confirmation by default.
-- **Local Fallback**: Supports **Ollama** for 100% private, offline LLM processing.
+## Safety & Privacy
+- **Emergency Stop**: Tap `Esc` at any time to kill all autonomous actions.
+- **Confirmation Mode**: Sensitive actions (sending messages, deleting files) require HUD confirmation.
+- **Local Fallback**: Supports Ollama for 100% private, offline LLM processing.
+- **All STT is local**: Parakeet runs entirely on your GPU. No audio leaves your machine.
 
 ---
 
-## 🤝 Contributing
-JARVIS is an evolving autonomous agent. We welcome contributions to our executor library and vision-verification heuristics!
-
----
-
-**Built with ❤️ for the future of Autonomous Web Interaction.**
+**Built with for the future of Autonomous Desktop Interaction.**
