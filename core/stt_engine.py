@@ -230,6 +230,10 @@ class STTEngine:
             self._load_tiny()
         return STTEngine._tiny_model
 
+    def has_whisper(self) -> bool:
+        """True if Whisper tiny was loaded (Parakeet-only mode returns False)."""
+        return STTEngine._tiny_model is not None
+
     def _get_large(self):
         if STTEngine._large_model is None:
             STTEngine._large_ready.wait(timeout=60)

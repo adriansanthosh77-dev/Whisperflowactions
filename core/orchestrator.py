@@ -981,7 +981,7 @@ class JARVISOrchestrator:
 
     def _start_sleep_timer(self):
         """Event-driven sleep timer. Fires on inactivity timeout. No polling."""
-        timeout = int(os.getenv("SLEEP_TIMEOUT_SECONDS", "60"))
+        timeout = int(os.getenv("SLEEP_TIMEOUT_SECONDS", "300"))
         self._idle_timer: threading.Timer | None = None
         self._warm_timer: threading.Timer | None = None
 
@@ -1001,6 +1001,8 @@ class JARVISOrchestrator:
             self._idle_timer.start()
 
         def _warm_whisper():
+            if not self.stt.has_whisper():
+                return
             try:
                 import numpy as np
                 model = self.stt._get_tiny()
