@@ -75,7 +75,7 @@ HALLUCINATION_PATTERNS = [
 class STTResult:
     def __init__(self, text: str, words: list, confidence: float,
                  low_confidence: bool, low_conf_words: list,
-                 model_used: str, duration: float):
+                 model_used: str, duration: float, error: str = ""):
         self.text = text
         self.words = words
         self.confidence = confidence
@@ -83,6 +83,7 @@ class STTResult:
         self.low_conf_words = low_conf_words
         self.model_used = model_used
         self.duration = duration
+        self.error = error
 
     def __bool__(self):
         return bool(self.text)
@@ -184,8 +185,8 @@ class STTEngine:
 
     def _check_parakeet_health(self):
         """Quick health check for Parakeet (file existence, <1s).
-        Sets _parakeet_healthy flag without loading the 23s model.
-        Model loads on first long-speech command; Whisper handles it instantly."""
+        Sets _parakeet_healthy flag without loading the model.
+        Model loads at boot via _warm_parakeet."""
         try:
             from core.stt_parakeet import check_parakeet_health
             healthy, reason = check_parakeet_health()
@@ -203,7 +204,7 @@ class STTEngine:
             from core.stt_parakeet import get_parakeet_stt
             pk = get_parakeet_stt(lazy=True)
             if pk and not pk.is_loaded():
-                logger.info("Eagerly loading Parakeet model at boot...")
+                logger.info("Eagerly loading Parakeet model (FP32) at boot (~10s)...")
                 pk._load_model()
                 logger.info("Parakeet model loaded at boot")
         except Exception as e:
@@ -254,6 +255,9 @@ class STTEngine:
         wav_bytes = self._preprocess_audio(wav_bytes)
         t_preprocess = time.time()
 
+        # Keep preprocessed (untrimmed) audio for Parakeet — it needs silence context
+        parakeet_wav = wav_bytes
+
         # Trim leading/trailing silence to get true speech duration
         from core.stt_parakeet import trim_silence
         wav_bytes, speech_dur = trim_silence(wav_bytes)
@@ -269,6 +273,7 @@ class STTEngine:
             return None
         duration = speech_dur
 
+        # For Whisper: decode trimmed audio
         audio = self._decode_audio(wav_bytes)
         t_decode = time.time()
         if audio is None or audio.size == 0:
@@ -290,10 +295,13 @@ class STTEngine:
                 logger.warning("Parakeet not loaded yet — blocking load")
                 pk._load_model()
 
+            # Use preprocessed (untrimmed) audio so Parakeet has silence context
+            pk_wav = parakeet_wav
+
             last_error = None
             for attempt in range(1, PARAKEET_RETRIES + 1):
                 try:
-                    result = pk.transcribe(wav_bytes, audio_duration=duration)
+                    result = pk.transcribe(pk_wav, audio_duration=duration)
                     if result:
                         text, confidence = result
                         elapsed = time.time() - start

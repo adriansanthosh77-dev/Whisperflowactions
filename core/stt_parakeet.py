@@ -1,6 +1,5 @@
 """
-stt_parakeet.py — NVIDIA Parakeet TDT 0.6B v3 via onnx-asr.
-Uses INT8 model for faster loading (~25s vs ~120s for FP32).
+stt_parakeet.py — NVIDIA Parakeet TDT 0.6B v3 via onnx-asr (FP32).
 """
 import os
 import re
@@ -30,11 +29,11 @@ def check_parakeet_health() -> tuple[bool, str]:
         return False, "onnx_asr package not installed (pip install onnx-asr)"
 
     # Check model files in huggingface cache
-    expected_files = [
-        "config.json",
-        "encoder-model.int8.onnx",
-        "decoder_joint-model.int8.onnx",
-    ]
+        expected_files = [
+            "config.json",
+            "encoder-model.onnx",
+            "decoder_joint-model.onnx",
+        ]
     snapshots_dir = _CACHE / "snapshots"
     if not snapshots_dir.exists():
         return False, f"Parakeet model not cached (no snapshots dir at {snapshots_dir})"
@@ -202,9 +201,9 @@ class ParakeetSTT:
                 self._model = onnx_asr.load_model(
                     MODEL_NAME,
                     providers=["CPUExecutionProvider"],
-                    quantization="int8",
+                    quantization=None,  # FP32 — INT8 quantization is broken for this model (always outputs blank)
                 )
-                logger.info("Parakeet TDT loaded (INT8/CPU).")
+                logger.info("Parakeet TDT loaded (FP32/CPU).")
             except Exception as e:
                 self._load_error = str(e)
                 logger.error(f"Parakeet load failed: {e}")
@@ -233,6 +232,21 @@ class ParakeetSTT:
             return False, f"Parakeet load failed: {self._load_error}"
         return False, "Parakeet model not yet loaded"
 
+    def _pad_audio(self, audio: np.ndarray, sr: int, min_duration: float = 1.5) -> np.ndarray:
+        """Pad audio with silence at both ends if shorter than min_duration.
+        Parakeet TDT needs sufficient audio context — very short clips return empty."""
+        actual_dur = len(audio) / sr
+        if actual_dur >= min_duration:
+            return audio
+        pad_samples = int((min_duration - actual_dur) * sr / 2)
+        padded = np.concatenate([
+            np.zeros(pad_samples, dtype=audio.dtype),
+            audio,
+            np.zeros(pad_samples, dtype=audio.dtype),
+        ])
+        logger.debug(f"Padded audio from {actual_dur:.2f}s to {len(padded)/sr:.2f}s")
+        return padded
+
     def transcribe(self, wav_bytes: bytes, audio_duration: float = 0.0) -> Optional[tuple[str, float]]:
         """Transcribe audio. Returns (text, confidence) or None."""
         if not self._model:
@@ -249,10 +263,14 @@ class ParakeetSTT:
                     sr = 16000
 
                 audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+                # Pad short audio with silence context — Parakeet needs it
+                audio = self._pad_audio(audio, sr, min_duration=1.5)
+
                 raw_text = self._model.recognize(audio, sample_rate=sr)
 
                 if not raw_text:
-                    logger.warning(f"Parakeet returned empty (audio dur={audio_duration:.2f}s, len={len(audio)})")
+                    logger.warning(f"Parakeet returned empty (audio dur={audio_duration:.2f}s, pad_len={len(audio)})")
                     return None
 
                 text = re.sub(r'<[^>]+>', '', raw_text).strip()
