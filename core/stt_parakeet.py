@@ -233,16 +233,17 @@ class ParakeetSTT:
         return False, "Parakeet model not yet loaded"
 
     def _pad_audio(self, audio: np.ndarray, sr: int, min_duration: float = 1.5) -> np.ndarray:
-        """Pad short audio by repeating it to reach min_duration.
-        Zero-padding shifts the model's internal normalization stats (mean/variance),
-        which hurts accuracy. Repeating preserves the speech statistics."""
+        """Pad short audio with silence to reach min_duration.
+        Parakeet TDT needs sufficient audio context — very short clips can return empty."""
         actual_dur = len(audio) / sr
         if actual_dur >= min_duration:
             return audio
-        repeats = int(np.ceil(min_duration / actual_dur))
-        padded = np.tile(audio, repeats)
-        padded = padded[:int(sr * min_duration)]
-        logger.debug(f"Padded audio from {actual_dur:.2f}s to {len(padded)/sr:.2f}s ({repeats}x repeat)")
+        pad_samples = int((min_duration - actual_dur) * sr)
+        padded = np.concatenate([
+            audio,
+            np.zeros(pad_samples, dtype=audio.dtype),
+        ])
+        logger.debug(f"Padded audio from {actual_dur:.2f}s to {len(padded)/sr:.2f}s")
         return padded
 
     def transcribe(self, wav_bytes: bytes, audio_duration: float = 0.0) -> Optional[tuple[str, float]]:
