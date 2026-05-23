@@ -1252,6 +1252,15 @@ def _fast_plan(text: str) -> list[IntentResult]:
             )
         ]
 
+    # ── 4. Semantic Embedding Match (MiniLM) before LLM fallback ──
+    try:
+        from core.semantic_intents import semantic_intent_match
+        semantic = semantic_intent_match(raw)
+        if semantic:
+            return [semantic]
+    except Exception:
+        pass
+
     return []
 
 

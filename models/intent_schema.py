@@ -56,6 +56,10 @@ class IntentResult:
     depends_on: list[str] = field(default_factory=list)
     on_failure: str = "abort"
     parallel_group: str = ""
+    # Structured fields (backward-compatible)
+    action: str = ""
+    complexity: str = "simple"
+    requires_llm: bool = False
 
     def validate(self) -> list[str]:
         missing: list[str] = []

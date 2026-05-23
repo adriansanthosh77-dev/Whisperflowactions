@@ -89,9 +89,11 @@ class TeachMode:
             "steps": steps,
             "source": "user_demonstration",
             "created": datetime.now().isoformat(),
-            "use_count": 0
+            "use_count": 0,
+            "embedding": None
         }
         self._save_workflows()
+        self._embed_workflow_async(trigger, self.workflows[trigger])
         logger.info(f"TeachMode: Saved manual workflow '{trigger}' ({len(steps)} steps)")
         return f"Got it! I'll remember '{trigger}' as a {len(steps)}-step workflow."
 
@@ -106,9 +108,11 @@ class TeachMode:
             "original_command": original_command,
             "source": "llm_learned",
             "created": datetime.now().isoformat(),
-            "use_count": 0
+            "use_count": 0,
+            "embedding": None
         }
         self._save_workflows()
+        self._embed_workflow_async(trigger, self.workflows[trigger])
         logger.info(f"TeachMode: Saved LLM workflow '{trigger}' ({len(steps)} steps)")
         return f"Learned! Next time you say '{trigger}', I'll do it instantly without the AI."
 
@@ -160,15 +164,18 @@ class TeachMode:
             "original_command": original_command,
             "source": "llm_auto_cache",
             "created": datetime.now().isoformat(),
-            "use_count": 0
+            "use_count": 0,
+            "embedding": None
         }
         self._save_workflows()
+        self._embed_workflow_async(trigger, self.workflows[trigger])
         logger.info(f"TeachMode: Auto-cached action workflow for '{trigger}'")
 
     # ── Workflow Lookup ───────────────────────────────────────────────────
 
     def find_workflow(self, command: str) -> Optional[dict]:
-        """Check if we have a learned workflow for this command."""
+        """Check if we have a learned workflow for this command.
+        Tries exact → fuzzy → semantic matching."""
         t = command.lower().strip()
         
         # Exact match
@@ -188,6 +195,61 @@ class TeachMode:
             self._save_workflows()
             return self.workflows[matched]
 
+        # Semantic match against workflow triggers
+        semantic = self._semantic_find_workflow(t, keys)
+        if semantic:
+            matched, score = semantic
+            logger.info(f"TeachMode: Semantic matched workflow '{t}' -> '{matched}' (sim={score:.2f})")
+            if score >= 0.72:
+                self.workflows[matched]["use_count"] = self.workflows[matched].get("use_count", 0) + 1
+                self._save_workflows()
+                return self.workflows[matched]
+
+        return None
+
+    def _embed_workflow_async(self, trigger: str, workflow: dict):
+        """Compute and store embedding for a workflow trigger (background)."""
+        import threading
+        def _do():
+            try:
+                from core.semantic_search import get_embedding_engine
+                eng = get_embedding_engine()
+                eng.ensure_loaded()
+                vec = eng.embed(trigger)
+                workflow["embedding"] = vec.tolist()
+                self._save_workflows()
+            except Exception as e:
+                logger.debug(f"Workflow embedding failed: {e}")
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _semantic_find_workflow(self, text: str, keys: list[str]) -> Optional[tuple[str, float]]:
+        """Semantic match using MiniLM embeddings. Returns (matched_key, score) or None."""
+        try:
+            from core.semantic_search import get_embedding_engine
+            eng = get_embedding_engine()
+            eng.ensure_loaded()
+            q_vec = eng.embed(text)
+            best_key = None
+            best_score = 0.0
+            for key in keys:
+                wf = self.workflows.get(key)
+                if not wf:
+                    continue
+                emb = wf.get("embedding")
+                if emb is None:
+                    vec = eng.embed(key)
+                    wf["embedding"] = vec.tolist()
+                else:
+                    import numpy as np
+                    vec = np.array(emb, dtype=np.float32)
+                sim = eng.compute_similarity(q_vec, vec)
+                if sim > best_score:
+                    best_score = sim
+                    best_key = key
+            if best_key and best_score >= 0.60:
+                return best_key, best_score
+        except Exception as e:
+            logger.debug(f"Semantic workflow match failed: {e}")
         return None
 
     # ── Status & Info ─────────────────────────────────────────────────────
