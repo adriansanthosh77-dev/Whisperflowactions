@@ -52,6 +52,7 @@ from executors.base_executor import BaseExecutor
 from core.setup_wizard import needs_setup, run_setup_wizard
 from core.vision_assistant import get_vision_assistant
 from core.skill_learner import get_skill_learner
+from core.transcript_stabilizer import TranscriptStabilizer
 from ui.overlay import Overlay, State, run_overlay_in_thread
 from ui.tray import run_tray_in_thread
 from models.intent_schema import Context, IntentResult, IntentType
@@ -118,6 +119,7 @@ class JARVISOrchestrator:
         self._abort_flag = False
         self._lock = threading.Lock()
         self._history = []
+        self._stabilizer = TranscriptStabilizer()
         self._first_wake_done = False
         self._pipeline_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=os.cpu_count() or 4,
@@ -443,21 +445,52 @@ class JARVISOrchestrator:
             # This captures the DOM and URL while the user is still speaking.
             ctx_future = self._pipeline_pool.submit(self.context.collect, light=True)
 
-            # Early STT: periodic transcription on partial audio for live captions
-            early_stt_result = []
-            early_stt_event = threading.Event()
+            # Early STT: periodic transcription on partial audio for HUD captions ONLY
+            # Never feeds execution — full STT runs on complete WAV after capture
+            _prediction_done = False
+            def _predict_intent_hint(text: str) -> str:
+                lower = text.lower().strip()
+                if lower.startswith(("open ", "launch ", "go to ", "navigate ")):
+                    return "Opening..."
+                if lower.startswith(("search ", "find ", "look up ")):
+                    return "Searching..."
+                if lower.startswith(("volume ", "mute ", "unmute ")):
+                    return "Volume..."
+                if lower.startswith(("type ", "write ", "enter ")):
+                    return "Typing..."
+                if lower.startswith(("close ", "quit ", "exit ")):
+                    return "Closing..."
+                if lower.startswith(("screenshot", "capture ")):
+                    return "Capturing..."
+                if lower.startswith(("scroll ", "click ", "press ", "switch ")):
+                    return "Navigating..."
+                if lower.startswith(("play ", "pause ", "stop ", "skip ")):
+                    return "Media..."
+                if lower.startswith(("brightness ", "lock ", "shutdown", "restart")):
+                    return "System..."
+                return ""
+
             def _early_stt(partial_wav):
+                nonlocal _prediction_done
                 r = self.stt.transcribe(partial_wav)
                 if r and r.text:
-                    early_stt_result.append(r)
-                    early_stt_event.set()
-                    text_for_log = r.text
-                    logger.info(f"[PIPE] Partial STT: '{text_for_log}' (conf={r.confidence:.2f})")
-                    # Send live caption to HUD
-                    self.overlay.send_caption(text_for_log, is_final=False)
+                    self._stabilizer.add_partial(r.text)
+                    caption = self._stabilizer.get_stable_text()
+                    logger.info(f"[PIPE] Partial STT: '{r.text}' → stable: '{caption}' (conf={r.confidence:.2f})")
+                    self.overlay.send_caption(caption, is_final=False)
+                    # Predictive orchestration: prewarm infrastructure before speech ends
+                    if not _prediction_done:
+                        hint = _predict_intent_hint(caption)
+                        if hint:
+                            self.overlay.set_state(State.THINKING, hint, fullscreen=False)
+                        # Prewarm browser if action looks web-related
+                        if caption.lower().startswith(("open ", "search ", "go to ", "navigate ", "launch ")):
+                            logger.info("[PIPE] Predictive: prewarming browser CDP")
+                            threading.Thread(target=BaseExecutor._ensure_browser, kwargs={"force": True}, daemon=True).start()
+                        _prediction_done = True
                     try:
                         with open("logs/latest_timing.log", "a") as _tf:
-                            _tf.write(f"  EARLY_RESULT text='{text_for_log}' conf={r.confidence:.3f} low_conf={r.low_confidence}\n")
+                            _tf.write(f"  EARLY_STABLE text='{caption}' conf={r.confidence:.3f}\n")
                             _tf.flush(); import os; os.fsync(_tf.fileno())
                     except Exception:
                         pass
@@ -485,40 +518,29 @@ class JARVISOrchestrator:
             # Speculative CDP warm during STT
             threading.Thread(target=BaseExecutor._ensure_browser, kwargs={"force": False}, daemon=True).start()
 
-            # Check if early STT already finished (speech was very short)
-            # Wait 1s for background early callback thread (whisper inference takes 1-2s)
-            _t_early_wait = time.time()
-            early_stt_event.wait(timeout=1.0)
-            # Use the LAST early result (most audio = most accurate)
-            use_early = early_stt_result and early_stt_result[-1].text.strip()
-            _t_early_done = time.time()
-
+            # Always run full STT on complete WAV for execution — never reuse partials
             def _on_stt_segment(seg_text: str):
                 logger.debug(f"[PIPE] STT segment: '{seg_text}'")
-                self.overlay.set_state(State.THINKING, f"Heard: {seg_text}")
 
-            if use_early:
-                stt_result = early_stt_result[-1]  # last = most audio = most accurate
-                _t_before_send = time.time()
-                self.overlay.send_caption("", is_final=True)
-            else:
-                # Call transcribe DIRECTLY (pipeline thread is already a thread, no pool needed)
-                stt_result = self.stt.transcribe(wav_bytes, _on_stt_segment)
-                _t_before_send = time.time()
-                self.overlay.send_caption("", is_final=True)
+            _t_stt_start = time.time()
+            stt_result = self.stt.transcribe(wav_bytes, _on_stt_segment)
             _t_stt_done = time.time()
-            _send_time = _t_stt_done - _t_before_send
-            _transcribe_time = _t_stt_done - _t_early_done - _send_time if not use_early else 0.0
-            # Write STT path timing to file with fsync (survives process kill)
-            _stt_timing = f"  STT_PATH use_early={use_early!r} wait={_t_early_done-_t_early_wait:.3f}s total={_t_stt_done-_t_early_wait:.3f}s transcribe={_transcribe_time:.3f}s send={_send_time:.3f}s results={len(early_stt_result)}\n"
+
+            # Update HUD with final stable transcript
+            if stt_result and stt_result.text:
+                self.overlay.send_caption(stt_result.text, is_final=True)
+            else:
+                self.overlay.send_caption("", is_final=True)
+            self._stabilizer.reset()
+            if self._abort_flag: return
+
+            t_parallel = time.time()
+            _stt_timing = f"  FULL_STT time={_t_stt_done-_t_stt_start:.3f}s stt_ready={t_parallel - t_audio:.2f}s\n"
             try:
                 with open("logs/latest_timing.log", "a") as _tf:
                     _tf.write(_stt_timing); _tf.flush(); import os; os.fsync(_tf.fileno())
             except Exception:
                 pass
-            if self._abort_flag: return
-
-            t_parallel = time.time()
             if not stt_result:
                 logger.info(f"[PIPE] STT returned no text in {t_parallel - t_audio:.2f}s, retrying...")
                 self.overlay.set_state(State.ERROR, "No speech detected")

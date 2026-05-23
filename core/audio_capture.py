@@ -32,9 +32,31 @@ FRAME_DURATION_MS = 30  # 10, 20, or 30 ms frames for webrtcvad
 FRAME_SIZE = int(SAMPLE_RATE * FRAME_DURATION_MS / 1000)  # samples per frame
 
 # Silence detection config
-SILENCE_THRESHOLD_FRAMES = 12   # ~360ms of silence → stop recording
 MAX_RECORDING_FRAMES = 600      # max ~18s of audio
-MIN_SPEECH_FRAMES = 1           # ignore sub-30ms noises (PTT: 1 frame)
+MIN_SPEECH_FRAMES = 8           # require 240ms voiced speech (filter breaths/key clicks)
+
+
+def _command_silence_frames(speech_frames: int) -> int:
+    """Adaptive silence timeout for command mode (PTT).
+    Shorter speech → faster cutoff for snappy UX.
+    Longer speech → allow more time for natural pauses."""
+    if speech_frames < 10:
+        return int(400 / FRAME_DURATION_MS)      # 400ms (13 frames)
+    if speech_frames < 30:
+        return int(600 / FRAME_DURATION_MS)      # 600ms (20 frames)
+    if speech_frames < 60:
+        return int(800 / FRAME_DURATION_MS)      # 800ms (27 frames)
+    return int(1000 / FRAME_DURATION_MS)         # 1000ms (33 frames)
+
+
+def _dictation_silence_frames(elapsed_ms: int) -> int:
+    """Conservative silence timeout for dictation mode.
+    Longer pauses needed between sentences without clipping."""
+    if elapsed_ms < 500:
+        return 8                                   # 240ms minimum
+    if elapsed_ms < 2000:
+        return 15                                  # 450ms
+    return 20                                      # 600ms
 
 # Pre-roll: keep last 180ms of audio before speech is detected
 PREROLL_FRAMES = 6
@@ -135,7 +157,6 @@ class AudioCapture:
         early_fired = False
         last_early_frame = 0
 
-        base_silence = SILENCE_THRESHOLD_FRAMES // 2 if push_to_talk else SILENCE_THRESHOLD_FRAMES
         min_speech = MIN_SPEECH_FRAMES if push_to_talk else 4
         ptt_deadline = time.time() + 10 if push_to_talk else None
         t_record_start = time.time()
@@ -195,8 +216,8 @@ class AudioCapture:
                             frames.append(raw_bytes)
                             speech_frame_count += 1
                             silence_count = 0
-                            # Fire early audio callback every ~300ms of speech for streaming STT captions
-                            if early_audio_callback and speech_frame_count >= 10 and (speech_frame_count - last_early_frame >= 10):
+                            # Fire early audio callback every ~720ms of speech for streaming STT captions
+                            if early_audio_callback and speech_frame_count >= 24 and (speech_frame_count - last_early_frame >= 24):
                                 last_early_frame = speech_frame_count
                                 early_wav = self._frames_to_wav(frames)
                                 logger.info(f"[AUDIO] Partial STT trigger at {speech_frame_count*FRAME_DURATION_MS}ms ({len(frames)} frames)")
@@ -204,9 +225,11 @@ class AudioCapture:
                         elif speech_started:
                             frames.append(raw_bytes)
                             silence_count += 1
-                            if silence_count >= 60:
-                                end_reason = f"silence_60frames_after_speech"
-                                logger.info(f"[AUDIO] 1.8s silence after speech, ending")
+                            adaptive_limit = _command_silence_frames(speech_frame_count)
+                            if silence_count >= adaptive_limit:
+                                silence_ms = adaptive_limit * FRAME_DURATION_MS
+                                end_reason = f"adaptive_silence_{silence_ms}ms"
+                                logger.info(f"[AUDIO] {silence_ms}ms silence after speech (speech_frames={speech_frame_count}), ending")
                                 break
                         elif len(frames) >= MAX_RECORDING_FRAMES:
                             end_reason = "max_frames_ptt"
@@ -226,14 +249,11 @@ class AudioCapture:
                             frames.append(raw_bytes)
                             silence_count += 1
                             elapsed_ms = speech_frame_count * FRAME_DURATION_MS
-                            if elapsed_ms < 500:
-                                effective_limit = 4
-                            elif elapsed_ms < 2000:
-                                effective_limit = base_silence
-                            else:
-                                effective_limit = base_silence + 6
+                            effective_limit = _dictation_silence_frames(elapsed_ms)
                             if silence_count >= effective_limit:
-                                end_reason = f"silence_{effective_limit}_frames"
+                                silence_ms = effective_limit * FRAME_DURATION_MS
+                                end_reason = f"dictation_silence_{silence_ms}ms"
+                                logger.info(f"[AUDIO] {silence_ms}ms dictation silence (speech_frames={speech_frame_count}), ending")
                                 break
 
                     if len(frames) >= MAX_RECORDING_FRAMES:
@@ -254,11 +274,6 @@ class AudioCapture:
             return None
 
         logger.info(f"[AUDIO] Captured {len(frames)} frames ({total_ms}ms, {total_time:.0f}ms wall)")
-        # Fire one final early callback with the complete WAV for maximum transcription accuracy
-        if early_audio_callback:
-            final_wav = self._frames_to_wav(frames)
-            logger.info(f"[AUDIO] Final STT trigger with {len(frames)} frames")
-            threading.Thread(target=early_audio_callback, args=(final_wav,), daemon=True).start()
         return self._frames_to_wav(frames)
 
     def _is_speech(self, raw_pcm: bytes, noise_threshold: float = FALLBACK_RMS_THRESHOLD) -> bool:
