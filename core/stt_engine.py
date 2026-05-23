@@ -105,6 +105,11 @@ class STTEngine:
             threading.Thread(target=self._check_parakeet_health, daemon=True).start()
             # Eagerly load Parakeet at boot so first command gets full speed
             threading.Thread(target=self._warm_parakeet, daemon=True).start()
+        elif STT_PROVIDER == "hybrid":
+            # Both Parakeet and Whisper large needed
+            threading.Thread(target=self._check_parakeet_health, daemon=True).start()
+            threading.Thread(target=self._warm_parakeet, daemon=True).start()
+            threading.Thread(target=self._warm_large, daemon=True).start()
         else:
             threading.Thread(target=self._load_tiny, daemon=True).start()
             threading.Thread(target=self._warm_large, daemon=True).start()
@@ -136,7 +141,7 @@ class STTEngine:
         """Background warm-up of large model — never blocks tiny model.
         Only loads if model is already downloaded locally."""
         import os as _os
-        model_dir = _os.path.join("models", f"models--Systran--faster-whisper-{STT_MODEL_LONG}")
+        model_dir = _os.path.join("models", f"models--{STT_MODEL_LONG.replace('/', '--')}")
         snapshots = _os.path.join(model_dir, "snapshots")
         has_files = _os.path.isdir(snapshots)
         if has_files:
@@ -211,9 +216,8 @@ class STTEngine:
             logger.warning(f"Parakeet warm load failed: {e}")
 
     def is_ready(self) -> bool:
-        """Check if STT engine is ready for transcribing.
-        For Parakeet, this means the model is loaded."""
-        if STT_PROVIDER == "parakeet":
+        """Check if STT engine is ready for transcribing."""
+        if STT_PROVIDER in ("parakeet", "hybrid"):
             from core.stt_parakeet import get_parakeet_stt
             pk = get_parakeet_stt(lazy=True)
             return pk.is_loaded() if pk else False
@@ -250,106 +254,99 @@ class STTEngine:
             pass
         return 0.0
 
+    def _is_simple_command(self, text: str) -> bool:
+        """Quick check if text is a simple command Parakeet can handle fine.
+        Complex queries (chat, summarize, explain, etc.) need Whisper accuracy."""
+        if not text:
+            return True
+        lower = text.lower().strip().strip(".,!?")
+        from core.brain_router import detect_task_type
+        task_type = detect_task_type(text)
+        # "general" means no specific keyword matched → likely complex/open-ended
+        # Action keywords Parakeet handles well regardless of task_type label
+        action_keywords = ("search ", "open ", "close ", "type ", "press ",
+                           "volume ", "brightness ", "scroll ", "click ",
+                           "go to ", "navigate ", "launch ", "play ", "stop ",
+                           "mute ", "unmute ", "lock ", "shutdown", "restart",
+                           "screenshot", "minimize", "maximize", "switch to",
+                           "start dictation", "stop dictation")
+        if lower.startswith(action_keywords):
+            return True
+        # Short commands (<4 words) are almost always simple
+        if len(lower.split()) < 4:
+            return True
+        # Known reflex/fast-plan commands
+        from core.planner import _fast_plan
+        return bool(_fast_plan(text))
+
+    def _transcribe_parakeet(self, wav_bytes: bytes, duration: float, start: float) -> Optional[STTResult]:
+        """Transcribe with Parakeet. Returns STTResult or None."""
+        from core.stt_parakeet import get_parakeet_stt
+        pk = get_parakeet_stt(lazy=True)
+        if not pk.is_loaded():
+            logger.warning("Parakeet not loaded yet — blocking load")
+            pk._load_model()
+
+        last_error = None
+        for attempt in range(1, PARAKEET_RETRIES + 1):
+            try:
+                result = pk.transcribe(wav_bytes, audio_duration=duration)
+                if result:
+                    text, confidence = result
+                    elapsed = time.time() - start
+                    logger.info(f"Parakeet: '{text[:60]}' conf={confidence:.2f} in {elapsed:.2f}s")
+                    return STTResult(text=text, words=[], confidence=confidence,
+                                     low_confidence=confidence < LOW_CONF_THRESHOLD,
+                                     low_conf_words=[], model_used="parakeet", duration=elapsed)
+                last_error = "empty result"
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(f"Parakeet attempt {attempt} failed: {e}")
+                if attempt < PARAKEET_RETRIES:
+                    time.sleep(0.5)
+        logger.warning(f"Parakeet failed after {PARAKEET_RETRIES} attempts — returning error")
+        return STTResult(text="", words=[], confidence=0.0,
+                         low_confidence=True, low_conf_words=[],
+                         model_used="parakeet", duration=time.time() - start,
+                         error=f"Parakeet failed: {last_error}")
+
     def transcribe(self, wav_bytes: bytes, on_segment: callable = None) -> Optional[STTResult]:
         start = time.time()
         if not wav_bytes:
             return None
 
-        # For Parakeet: skip preprocessing — model does its own internal normalization
-        # Clipping from peak normalization destroys quiet speech accuracy
-        if STT_PROVIDER == "parakeet":
-            parakeet_wav = wav_bytes
-            t_preprocess = time.time()
+        # Trim to check speech duration (shared path for all providers)
+        from core.stt_parakeet import trim_silence
+        _, speech_dur = trim_silence(wav_bytes)
+        if speech_dur <= 0:
+            return None
+        if speech_dur < MIN_STT_SPEECH_SECONDS:
+            logger.info("STT skipped: speech %.2fs below minimum %.2fs",
+                        speech_dur, MIN_STT_SPEECH_SECONDS)
+            return None
 
-            # Still trim to check speech duration
-            from core.stt_parakeet import trim_silence
-            _, speech_dur = trim_silence(wav_bytes)
-            t_trim = time.time()
-            if speech_dur <= 0:
-                return None
-            if speech_dur < MIN_STT_SPEECH_SECONDS:
-                logger.info(
-                    "STT skipped: speech %.2fs below minimum %.2fs",
-                    speech_dur,
-                    MIN_STT_SPEECH_SECONDS,
-                )
-                return None
-            duration = speech_dur
-
-            logger.info(
-                "STT prep: trim=%.2fs speech=%.2fs",
-                t_trim - t_preprocess,
-                speech_dur,
-            )
-        else:
-            # Whisper path: preprocess + trim
-            wav_bytes = self._preprocess_audio(wav_bytes)
-            t_preprocess = time.time()
-
-            from core.stt_parakeet import trim_silence
-            wav_bytes, speech_dur = trim_silence(wav_bytes)
-            t_trim = time.time()
-            if speech_dur <= 0:
-                return None
-            if speech_dur < MIN_STT_SPEECH_SECONDS:
-                logger.info(
-                    "STT skipped: speech %.2fs below minimum %.2fs",
-                    speech_dur,
-                    MIN_STT_SPEECH_SECONDS,
-                )
-                return None
-            duration = speech_dur
-
+        # ── Hybrid: Parakeet first, then check if we need Whisper ──
+        if STT_PROVIDER == "hybrid":
+            pk_result = self._transcribe_parakeet(wav_bytes, speech_dur, start)
+            if pk_result and pk_result.text and self._is_simple_command(pk_result.text):
+                return pk_result
+            # Complex query → fall back to Whisper large for better accuracy
+            logger.info("STT hybrid: complex intent → Whisper large")
             audio = self._decode_audio(wav_bytes)
-            t_decode = time.time()
             if audio is None or audio.size == 0:
-                return None
-            logger.info(
-                "STT prep: preprocess=%.2fs trim=%.2fs decode=%.2fs speech=%.2fs",
-                t_preprocess - start,
-                t_trim - t_preprocess,
-                t_decode - t_trim,
-                speech_dur,
-            )
+                return pk_result
+            return self._fallback_whisper(audio, wav_bytes, speech_dur, start, on_segment)
 
-        # ── Parakeet path (primary when configured) ──
+        # ── Parakeet path (exclusive) ──
         if STT_PROVIDER == "parakeet":
-            from core.stt_parakeet import get_parakeet_stt
+            return self._transcribe_parakeet(wav_bytes, speech_dur, start)
 
-            pk = get_parakeet_stt(lazy=True)
-            if not pk.is_loaded():
-                logger.warning("Parakeet not loaded yet — blocking load")
-                pk._load_model()
-
-            # Use preprocessed (untrimmed) audio so Parakeet has silence context
-            pk_wav = parakeet_wav
-
-            last_error = None
-            for attempt in range(1, PARAKEET_RETRIES + 1):
-                try:
-                    result = pk.transcribe(pk_wav, audio_duration=duration)
-                    if result:
-                        text, confidence = result
-                        elapsed = time.time() - start
-                        logger.info(f"Parakeet: '{text[:60]}' conf={confidence:.2f} in {elapsed:.2f}s")
-                        return STTResult(text=text, words=[], confidence=confidence,
-                                         low_confidence=confidence < LOW_CONF_THRESHOLD,
-                                         low_conf_words=[], model_used="parakeet", duration=elapsed)
-                    last_error = "empty result"
-                except Exception as e:
-                    last_error = str(e)
-                    logger.warning(f"Parakeet attempt {attempt} failed: {e}")
-                    if attempt < PARAKEET_RETRIES:
-                        time.sleep(0.5)
-
-            logger.warning(f"Parakeet failed after {PARAKEET_RETRIES} attempts — returning error")
-            return STTResult(text="", words=[], confidence=0.0,
-                             low_confidence=True, low_conf_words=[],
-                             model_used="parakeet", duration=time.time() - start,
-                             error=f"Parakeet failed: {last_error}")
-
-        # ── Whisper path (primary when not parakeet) ──
-        return self._fallback_whisper(audio, wav_bytes, duration, start, on_segment)
+        # ── Whisper path ──
+        wav_bytes = self._preprocess_audio(wav_bytes)
+        audio = self._decode_audio(wav_bytes)
+        if audio is None or audio.size == 0:
+            return None
+        return self._fallback_whisper(audio, wav_bytes, speech_dur, start, on_segment)
 
     def _fallback_whisper(self, audio, wav_bytes: bytes, duration: float, start: float,
                           on_segment: callable = None) -> Optional[STTResult]:
