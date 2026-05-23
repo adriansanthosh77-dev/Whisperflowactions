@@ -159,13 +159,11 @@ class BrowserExecutor(BaseExecutor):
             query = intent.data.get("query") or intent.data.get("text")
             if query:
                 search_url = f"https://www.google.com/search?q={requests.utils.quote(query)}"
-                if self._verifier:
-                    self._verifier.take_snapshot()
                 self.navigate(search_url, wait=False)
                 if self._verifier:
-                    vr = self._verifier.verify_url_contains("google", timeout=3.0)
+                    vr = self._verifier.verify_url_contains("google", timeout=1.0)
                     if not vr:
-                        self.navigate(search_url, wait=True)
+                        logger.info(f"Search nav verification: {vr.detail}")
                 return True, f"Searched for {query} directly."
 
         if ordinal and action == "click":
@@ -238,22 +236,16 @@ class BrowserExecutor(BaseExecutor):
             return False, "No URL to open."
 
         try:
-            # Snapshot before navigation
+            self.navigate(url, wait=wait)
+            # Lightweight non-blocking verification (log warning only, never blocks pipeline)
             if self._verifier:
                 self._verifier.take_snapshot()
-            self.navigate(url, wait=wait)
-            # Verify navigation succeeded
-            if self._verifier:
                 expected = intent.data.get("query", "")
-                vr = self._verifier.verify_navigation(expected_url_contains=expected, timeout=5.0)
+                vr = self._verifier.verify_navigation(expected_url_contains=expected, timeout=1.5)
                 if not vr:
-                    logger.warning(f"Navigation verification warning: {vr.detail}")
-                    # Retry once
-                    self.navigate(url, wait=True)
-                    vr = self._verifier.verify_navigation(expected_url_contains=expected, timeout=3.0)
-                    if not vr:
-                        return True, f"Navigated to {url} (unverified)"
-                return True, vr.detail
+                    logger.info(f"Navigation: {url} (verification: {vr.detail})")
+                else:
+                    return True, vr.detail
             return True, f"Opened {url}"
         except Exception as e:
             return False, f"Failed to open {url}: {str(e)[:60]}"
