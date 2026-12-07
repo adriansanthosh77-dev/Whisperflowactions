@@ -77,6 +77,10 @@ _R = {
     "open_only":         re.compile(r"^(?:open|go to|launch|execute|run)\s+(.+)$", re.I),
     "type_only":         re.compile(r"^(?:type|enter)\s+(.+)$", re.I),
     "click":             re.compile(r"^(?:click|press|tap)\s+(.+)$", re.I),
+    "desktop_click":     re.compile(r"^(?:click|press|tap|select|choose)\s+(.+?)\s+(?:in|on|inside)\s+(?:the\s+)?(.+?)(?:\s+app)?$", re.I),
+    "desktop_type":      re.compile(r"^(?:type|enter|input|write)\s+[\"']?(.+?)[\"']?\s+(?:in|into|inside)\s+(.+?)\s+(?:in|on|inside)\s+(?:the\s+)?(.+?)(?:\s+app)?$", re.I),
+    "desktop_status":    re.compile(r"^(?:desktop|computer)\s+status$", re.I),
+    "desktop_apps":      re.compile(r"^(?:list|show|what)\s+(?:are\s+)?(?:the\s+)?(?:running\s+)?(?:apps|applications|windows)$", re.I),
 }
 
 
@@ -356,6 +360,26 @@ def _fast_plan(text: str) -> list[IntentResult]:
             ]
 
 
+
+    # Pattern: "type hello into the search box in brave" → desktop field entry
+    desk_type_early = _R["desktop_type"].match(raw)
+    if desk_type_early:
+        text, field, app = desk_type_early.groups()
+        return [
+            IntentResult(
+                IntentType.PC_ACTION,
+                "pc",
+                app.strip(),
+                {
+                    "operation": "desktop_task",
+                    "app": app.strip(),
+                    "steps": [{"action": "type", "target": field.strip(), "text": text.strip()}],
+                    "safety_level": "safe",
+                },
+                0.93,
+                raw,
+            )
+        ]
 
     # Pattern: "type Hello World"
     dictation_match = _R["type_fast"].match(raw)
@@ -956,6 +980,59 @@ def _fast_plan(text: str) -> list[IntentResult]:
         operation = entry.pop("operation", "launch_app")
         result = IntentResult(IntentType.PC_ACTION, "pc", "", {"operation": operation, "safety_level": "safe", **entry}, 0.95, raw, requires_verification=False)
         return [_apply_context(result, _CURRENT_CONTEXT)]
+
+    # ── Desktop app UI commands (agent-desktop) ──
+    # Checked before fuzzy matching so "click X in <app>" phrasing isn't
+    # swallowed by unrelated single-word reflexes.
+    desk_click_match = _R["desktop_click"].match(raw)
+    if desk_click_match:
+        target, app = desk_click_match.groups()
+        key_targets = {"enter", "tab", "escape", "backspace", "space", "delete"}
+        if target.strip().lower() in key_targets:
+            return [
+                IntentResult(
+                    IntentType.PC_ACTION,
+                    "pc",
+                    app.strip(),
+                    {
+                        "operation": "desktop_press",
+                        "app": app.strip(),
+                        "key": target.strip().lower(),
+                        "safety_level": "safe",
+                    },
+                    0.92,
+                    raw,
+                )
+            ]
+        return [
+            IntentResult(
+                IntentType.PC_ACTION,
+                "pc",
+                app.strip(),
+                {
+                    "operation": "desktop_task",
+                    "app": app.strip(),
+                    "steps": [{"action": "click", "target": target.strip()}],
+                    "safety_level": "safe",
+                },
+                0.92,
+                raw,
+            )
+        ]
+
+    if _R["desktop_status"].match(raw):
+        return [
+            IntentResult(IntentType.PC_ACTION, "pc", "",
+                         {"operation": "desktop_status", "safety_level": "safe"},
+                         0.95, raw)
+        ]
+
+    if _R["desktop_apps"].match(raw):
+        return [
+            IntentResult(IntentType.PC_ACTION, "pc", "",
+                         {"operation": "desktop_list_apps", "safety_level": "safe"},
+                         0.95, raw)
+        ]
 
     unsupported_reflexes = {
         "pin tab", "mute tab", "unmute tab", "reader mode",

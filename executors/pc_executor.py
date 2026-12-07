@@ -62,6 +62,9 @@ SAFE_OPERATIONS = {
     "get_current_user", "get_ip_address", "get_screen_resolution",
     "empty_recycle_bin", "break_timer", "toggle_night_light", "toggle_focus_assist",
     "search_memory",
+    "desktop_snapshot", "desktop_find", "desktop_click", "desktop_type",
+    "desktop_set_value", "desktop_task", "desktop_status", "desktop_launch",
+    "desktop_list_apps", "desktop_press",
 }
 
 APP_COMMANDS = {
@@ -277,6 +280,8 @@ class PCExecutor:
                 return self._toggle_focus_assist().as_tuple()
             if op == "search_memory":
                 return self._search_memory(intent).as_tuple()
+            if op.startswith("desktop_"):
+                return self._desktop_action(op, intent).as_tuple()
             # Check plugin operations
             from core.plugin_manager import get_plugin_manager
             plugin_handler = get_plugin_manager().get_operation_handler(op)
@@ -286,6 +291,104 @@ class PCExecutor:
         except Exception as e:
             logger.exception("PC action failed: %s", e)
             return False, f"PC action failed: {str(e)[:100]}"
+
+    def _desktop_action(self, op: str, intent: IntentResult) -> ExecutionResult:
+        """Route desktop_* operations to the agent-desktop executor."""
+        from executors.agent_desktop_executor import get_agent_desktop
+        desk = get_agent_desktop()
+
+        if not desk.is_available():
+            return ExecutionResult(
+                False,
+                "agent-desktop is not installed. Run: npm install -g agent-desktop",
+            )
+
+        app = intent.data.get("app") or intent.target or intent.app or None
+        if app and app.lower() in ("pc", "desktop", "computer", ""):
+            app = None
+        target = intent.data.get("target") or intent.target or ""
+        text = intent.data.get("text") or ""
+        query = intent.data.get("query") or target
+
+        if op == "desktop_status":
+            env = desk.status()
+            data = env.get("data") or {}
+            perms = data.get("permissions") or {}
+            return ExecutionResult(
+                bool(env.get("ok")),
+                f"agent-desktop {data.get('version', '?')} on {data.get('platform', '?')}; "
+                f"accessibility={perms.get('accessibility', {}).get('state', '?')}",
+            )
+        if op == "desktop_list_apps":
+            apps = desk.list_apps()
+            names = ", ".join(a.get("name", "?") for a in apps[:15])
+            return ExecutionResult(True, f"Running apps: {names or 'none'}",
+                                   observed_state={"apps": [a.get("name") for a in apps]})
+        if op == "desktop_launch":
+            name = intent.data.get("app_name") or intent.data.get("launch") or target
+            ok, msg = desk.launch(name, activate=False)
+            if not ok:
+                # agent-desktop doesn't know Windows aliases/UWP — try exe map
+                cmd = APP_COMMANDS.get((name or "").strip().lower())
+                if cmd and not str(cmd).endswith(":"):
+                    ok, msg = desk.launch(cmd, activate=False)
+                if not ok:
+                    # last resort: OS launch
+                    if platform_launch((name or "").strip().lower()):
+                        ok, msg = True, "launched via OS"
+            return ExecutionResult(ok, f"Launch {name}: {msg}")
+        if op == "desktop_snapshot":
+            data = desk.snapshot(app=app)
+            if not data:
+                return ExecutionResult(False, f"No snapshot for {app or 'focused app'}.")
+            return ExecutionResult(
+                True,
+                f"Snapshot: {data.get('ref_count', 0)} interactive elements.",
+                observed_state={"snapshot_id": data.get("snapshot_id"),
+                                "ref_count": data.get("ref_count")},
+            )
+        if op == "desktop_find":
+            matches = desk.find(app=app, text=query, name=intent.data.get("name", ""),
+                                role=intent.data.get("role", ""))
+            names = "; ".join(f"{m.get('role')} '{m.get('name')}'" for m in matches[:8])
+            return ExecutionResult(True, f"Found {len(matches)}: {names or 'none'}",
+                                   observed_state={"matches": matches[:10]})
+        if op == "desktop_press":
+            combo = intent.data.get("key") or intent.data.get("combo") or target
+            ok, msg = desk.press(combo, app=app)
+            return ExecutionResult(ok, f"Press {combo}: {msg}")
+        if op == "desktop_task":
+            goal = intent.data.get("goal") or intent.raw_text or target
+            steps = intent.data.get("steps")
+            ok, msg = desk.run_task(goal, app=app, steps=steps,
+                                    max_steps=int(intent.data.get("max_steps", 6)))
+            return ExecutionResult(ok, msg)
+        if op == "desktop_click":
+            # explicit ref or target description
+            ref = intent.data.get("ref") or ""
+            if ref:
+                ok, msg = desk.click(ref, app=app)
+                return ExecutionResult(ok, f"Click {ref}: {msg}")
+            return self._desktop_task_result(desk, {"action": "click", "target": query or target}, app)
+        if op == "desktop_type":
+            ref = intent.data.get("ref") or ""
+            if ref:
+                ok, msg = desk.type_text(ref, text, app=app)
+                return ExecutionResult(ok, f"Type into {ref}: {msg}")
+            return self._desktop_task_result(
+                desk, {"action": "type", "target": query or target, "text": text}, app)
+        if op == "desktop_set_value":
+            ref = intent.data.get("ref") or ""
+            if ref:
+                ok, msg = desk.type_text(ref, text or target, app=app, use_set_value=True)
+                return ExecutionResult(ok, f"Set {ref}: {msg}")
+            return self._desktop_task_result(
+                desk, {"action": "set_value", "target": query, "value": text or target}, app)
+        return ExecutionResult(False, f"Unknown desktop action: {op}")
+
+    def _desktop_task_result(self, desk, step: dict, app) -> ExecutionResult:
+        ok, msg = desk.run_task("", app=app, steps=[step])
+        return ExecutionResult(ok, msg)
 
     def _chat_reflex(self, intent: IntentResult) -> ExecutionResult:
         mode = intent.data.get("mode", "draft")

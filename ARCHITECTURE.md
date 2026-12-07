@@ -23,6 +23,7 @@ action_router.py         ← dispatches IntentResult → executor
 base_executor.py         ← CDP browser automation, health checks, sidecar lifecycle
 pc_executor.py           ← local PC actions (launch, type, media, volume, etc.)
 browser_executor.py      ← adaptive browser task engine
+agent_desktop_executor.py← agent-desktop CLI wrapper (OS accessibility tree, any app)
 chat_executor.py         ← conversational responses
 feedback_store.py        ← SQLite FTS5 session history + reminders + taught workflows
 memory_store.py          ← SQLite FTS5 fact memory + embedding column
@@ -255,6 +256,9 @@ IntentResult → ActionRouter.route(intent, ctx):
   ├── IntentType.PC_ACTION / CHAT_REFLEX
   │     → PCExecutor.execute()
   │       keyboard.type() / media.key / volume.set / shell.run()
+  │       desktop_* ops → AgentDesktopExecutor (agent-desktop CLI:
+  │         UI Automation snapshot → find element → click/type/set-value,
+  │         works on ANY desktop app, not just the browser)
   │
   ├── IntentType.BROWSER_ACTION / OPEN_APP / SUMMARIZE
   │     → BaseExecutor._ensure_browser()
