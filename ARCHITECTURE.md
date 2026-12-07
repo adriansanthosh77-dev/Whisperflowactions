@@ -25,6 +25,7 @@ pc_executor.py           ← local PC actions (launch, type, media, volume, etc.
 browser_executor.py      ← adaptive browser task engine
 agent_desktop_executor.py← agent-desktop CLI wrapper (OS accessibility tree, any app)
 opencli_executor.py       ← opencli CLI wrapper (DOM-level control of the real browser)
+agent_reach_executor.py   ← agent-reach/yt-dlp/bili wrapper (media transcription, YouTube/B站/subtitles, Jina web reads)
 chat_executor.py         ← conversational responses
 feedback_store.py        ← SQLite FTS5 session history + reminders + taught workflows
 memory_store.py          ← SQLite FTS5 fact memory + embedding column
@@ -264,6 +265,9 @@ IntentResult → ActionRouter.route(intent, ctx):
   │         control of the real browser via extension — click/type/fill/
   │         extract/eval/tabs; division of labor: agent-desktop = windows
   │         & native UI, opencli = inside web pages)
+  │       reach_* ops → AgentReachExecutor (agent-reach + yt-dlp + bili-cli:
+  │         transcribe video/podcast audio, YouTube/B站 metadata &
+  │         subtitles, Jina Reader page reads — media & cross-platform)
   │
   ├── IntentType.BROWSER_ACTION / OPEN_APP / SUMMARIZE
   │     → BaseExecutor._ensure_browser()

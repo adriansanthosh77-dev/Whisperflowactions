@@ -96,6 +96,14 @@ _R = {
     "new_window":        re.compile(r"^(?:open|create|new)\s+(?:a\s+)?new\s+window(?:\s+in\s+(.+?))?\s*$", re.I),
     "close_window":      re.compile(r"^close\s+(?:this\s+|the\s+)?(?:window|browser|brave|chrome|edge|firefox)(?:\s+window)?\s*$", re.I),
     "close_app_window":  re.compile(r"^close\s+(?:the\s+)?(?:window\s+of|app\s+)?(.+?)(?:\s+window)?\s*$", re.I),
+    # ── Media transcription & platform reads (agent-reach) ──
+    "reach_transcribe":  re.compile(r"^(?:transcribe|transcription of|speech to text(?:\s+of)?)\s+(?:this|the|that)?\s*(?:video|podcast|youtube video|audio|clip|it)?\s*$", re.I),
+    "reach_subtitles":   re.compile(r"^(?:what does|get|fetch|read|show)\s+(?:the\s+)?(?:subtitles?|captions?|transcript)\s+(?:of|for|on)?\s*(?:this|the|that)?\s*(?:video|podcast|it|youtube)?\s*$", re.I),
+    "reach_ask_video":   re.compile(r"^what does\s+(?:this|the|that)\s+(?:video|podcast|clip|it)\s+(?:say|talk about|cover|discuss)\s*$", re.I),
+    "reach_video_info":  re.compile(r"^(?:video|youtube)\s+(?:info|details|metadata|description|summary)\s*(?:of|for|about)?\s*(?:this|the|that)?\s*(?:video|it|youtube)?\s*$", re.I),
+    "reach_read_url":    re.compile(r"^read\s+(https?://\S+)\s*$", re.I),
+    "reach_bili_search": re.compile(r"^search\s+(?:bilibili|b站|bili)\s+(?:for\s+)?[\"']?(.+?)[\"']?\s*$", re.I),
+    "reach_status":      re.compile(r"^(?:agent[\s-]?reach|reach)\s+(?:status|health|doctor)$", re.I),
 }
 
 # Apps whose "page content" is DOM — route click/type to opencli (web_*)
@@ -493,6 +501,27 @@ def _fast_plan(text: str) -> list[IntentResult]:
             return [IntentResult(IntentType.PC_ACTION, "pc", "",
                                  {"operation": "web_tab", "tab_action": "select",
                                   "tab_id": _wextra, "safety_level": "safe"},
+                                 0.9, raw)]
+
+    # ── Media transcription & platform reads (agent-reach) ──
+    _reach_map = [
+        ("reach_transcribe",  "reach_transcribe",  None),
+        ("reach_subtitles",   "reach_subtitles",   None),
+        ("reach_ask_video",   "reach_subtitles",   None),
+        ("reach_video_info",  "reach_video_info",  None),
+        ("reach_read_url",    "reach_read_url",    "url"),
+        ("reach_bili_search", "reach_bili_search", "query"),
+        ("reach_status",      "reach_status",      None),
+    ]
+    for _rname, _rop, _rfield in _reach_map:
+        _rm = _R[_rname].match(raw)
+        if _rm:
+            _rdata = {"operation": _rop, "safety_level": "safe"}
+            if _rfield == "url":
+                _rdata["url"] = _rm.group(1)
+            elif _rfield == "query":
+                _rdata["query"] = _rm.group(1).strip()
+            return [IntentResult(IntentType.PC_ACTION, "pc", "", _rdata,
                                  0.9, raw)]
 
     # Pattern: "summarize this", "give me a summary"

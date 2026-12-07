@@ -167,6 +167,20 @@ def check_opencli() -> Check:
         return Check("opencli", True, f"check skipped: {e}")
 
 
+def check_agent_reach() -> Check:
+    """Optional: agent-reach powers reach_* media/platform read ops."""
+    try:
+        from executors.agent_reach_executor import get_agent_reach
+        reach = get_agent_reach()
+        if not reach.is_available():
+            return Check("agent-reach", True,
+                         "not installed (optional) — reach_* ops disabled; "
+                         "install: uv tool install agent-reach")
+        return Check("agent-reach", True, reach.status())
+    except Exception as e:
+        return Check("agent-reach", True, f"check skipped: {e}")
+
+
 def check_system() -> Check:
     """Cross-platform OS and hardware summary."""
     bits = "64bit" if sys.maxsize > 2 ** 32 else "32bit"
@@ -212,6 +226,7 @@ def run_checks() -> list[Check]:
         check_api_keys(),
         check_agent_desktop(),
         check_opencli(),
+        check_agent_reach(),
     ]
 
 

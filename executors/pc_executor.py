@@ -70,6 +70,8 @@ SAFE_OPERATIONS = {
     "web_scroll", "web_select", "web_check", "web_hover", "web_upload",
     "web_drag", "web_dialog", "web_wait", "web_screenshot", "web_tab",
     "web_task", "web_status", "web_close",
+    "reach_status", "reach_transcribe", "reach_video_info", "reach_subtitles",
+    "reach_read_url", "reach_bili_search", "reach_bili_info",
 }
 
 APP_COMMANDS = {
@@ -289,6 +291,8 @@ class PCExecutor:
                 return self._desktop_action(op, intent).as_tuple()
             if op.startswith("web_"):
                 return self._web_action(op, intent).as_tuple()
+            if op.startswith("reach_"):
+                return self._reach_action(op, intent, context).as_tuple()
             # Check plugin operations
             from core.plugin_manager import get_plugin_manager
             plugin_handler = get_plugin_manager().get_operation_handler(op)
@@ -584,6 +588,70 @@ class PCExecutor:
             ok, msg = web.close()
             return ExecutionResult(ok, msg)
         return ExecutionResult(False, f"Unknown web action: {op}")
+
+    def _reach_action(self, op: str, intent: IntentResult,
+                      context=None) -> ExecutionResult:
+        """Route reach_* ops to agent-reach/yt-dlp/bili media & platform reads."""
+        from executors.agent_reach_executor import get_agent_reach
+        reach = get_agent_reach()
+
+        if not reach.is_available():
+            return ExecutionResult(
+                False,
+                "agent-reach not installed. Install: uv tool install agent-reach",
+            )
+
+        data = intent.data or {}
+        target = str(data.get("target") or intent.target or "")
+        url = str(data.get("url") or target or "")
+        # fall back to the active browser URL from context when the command
+        # says "this video" without naming one
+        if not url and context is not None:
+            url = str(getattr(context, "url", "") or "")
+        query = str(data.get("query") or data.get("text") or "")
+
+        if op == "reach_status":
+            return ExecutionResult(True, reach.status())
+        if op == "reach_transcribe":
+            src = url or str(data.get("source") or "")
+            if not src:
+                return ExecutionResult(
+                    False, "nothing to transcribe — open a video page first "
+                           "or say the URL")
+            ok, msg = reach.transcribe(src)
+            return ExecutionResult(ok, msg[:1200] if ok else msg)
+        if op == "reach_video_info":
+            if not url:
+                return ExecutionResult(False, "need a video URL")
+            ok, info = reach.video_info(url)
+            if not ok:
+                return ExecutionResult(False, info.get("error", "info failed"))
+            desc = (f"{info.get('title')} — {info.get('uploader')} "
+                    f"({info.get('duration')}s)\n{info.get('description', '')[:400]}")
+            return ExecutionResult(True, desc,
+                                   observed_state=info)
+        if op == "reach_subtitles":
+            if not url:
+                return ExecutionResult(False, "need a video URL")
+            ok, msg = reach.subtitles(url)
+            return ExecutionResult(ok, msg[:1200] if ok else msg)
+        if op == "reach_read_url":
+            if not url:
+                return ExecutionResult(False, "need a URL")
+            ok, msg = reach.read_url(url)
+            return ExecutionResult(ok, msg[:1200] if ok else msg)
+        if op == "reach_bili_search":
+            if not query:
+                return ExecutionResult(False, "need a search query")
+            ok, msg = reach.bili_search(query)
+            return ExecutionResult(ok, msg if ok else msg[:300])
+        if op == "reach_bili_info":
+            bvid = str(data.get("bvid") or target)
+            if not bvid:
+                return ExecutionResult(False, "need a BV id")
+            ok, msg = reach.bili_info(bvid)
+            return ExecutionResult(ok, msg[:1200] if ok else msg)
+        return ExecutionResult(False, f"Unknown reach action: {op}")
 
     def _chat_reflex(self, intent: IntentResult) -> ExecutionResult:
         mode = intent.data.get("mode", "draft")

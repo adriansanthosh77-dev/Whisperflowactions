@@ -25,6 +25,7 @@ from mcp_server.tools_fs import register_fs_tools
 from mcp_server.tools_composio import register_composio_tools
 from mcp_server.tools_desktop import register_desktop_tools
 from mcp_server.tools_web import register_web_tools
+from mcp_server.tools_reach import register_reach_tools
 from mcp_server.resources import register_resources
 from mcp_server.prompts import register_prompts
 
@@ -43,6 +44,7 @@ def create_mcp_server(name="JARVIS Reflex MCP") -> "FastMCP":
     register_composio_tools(mcp)
     register_desktop_tools(mcp)
     register_web_tools(mcp)
+    register_reach_tools(mcp)
 
     # Register resources
     register_resources(mcp)
