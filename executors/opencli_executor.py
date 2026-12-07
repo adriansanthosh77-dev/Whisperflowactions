@@ -76,12 +76,24 @@ class OpenCliExecutor:
 
     # ── core runner ───────────────────────────────────────────────────
 
-    def _base_cmd(self) -> list[str]:
+    def _cli_prefix(self) -> list[str]:
+        """
+        Command prefix for opencli. npm .cmd shims mangle quotes in args
+        (breaks eval JS), so prefer invoking the node entry script directly.
+        """
         if not self._bin:
             return []
         if _needs_shell(self._bin):
-            return ["cmd", "/c", self._bin, "browser", self.session]
-        return [self._bin, "browser", self.session]
+            script = os.path.join(
+                os.path.dirname(self._bin), "node_modules",
+                "@jackwener", "opencli", "dist", "src", "main.js")
+            if os.path.isfile(script):
+                return [shutil.which("node") or "node", script]
+            return ["cmd", "/c", self._bin]
+        return [self._bin]
+
+    def _base_cmd(self) -> list[str]:
+        return self._cli_prefix() + ["browser", self.session]
 
     def _run_browser(self, args: list[str], timeout: int = DEFAULT_TIMEOUT,
                      stdin_text: Optional[str] = None) -> dict:
@@ -302,24 +314,99 @@ class OpenCliExecutor:
         return best_i if best_s >= max(1, len(tokens) // 2) else None
 
     def click(self, target: str = "", loc: Optional[dict] = None) -> tuple[bool, str]:
-        tgt, loc = self.split_target(target, loc)
-        args = self._locator_args(loc or {})
-        if tgt:
-            args.append(str(tgt))
-        desc = (loc or {}).get("name") or (target or "")
-        env = self._run_browser(["click"] + args, timeout=30)
+        env = self._run_element("click", target, loc)
         if self._ok(env):
             data = self._data(env) or {}
-            return True, f"Clicked {data.get('target', tgt or desc or 'element')}"
+            return True, f"Clicked {data.get('target', target or 'element')}"
         err = self._msg(env)
-        if desc and not tgt.isdigit():
-            idx = self.find_index(desc)
-            if idx is not None:
-                env = self._run_browser(["click", str(idx)], timeout=30)
-                if self._ok(env):
-                    return True, f"Clicked index {idx}"
-                err += f"; index retry: {self._msg(env)}"
+        # DOM .click() fallback — covers controls CDP clicks miss
+        # (styled/hidden checkbox inputs, label-wrapped controls)
+        fb = self._eval_click(target, loc)
+        if fb:
+            return True, f"Clicked via DOM eval ({fb})"
         return False, err
+
+    # ── DOM-eval fallbacks ────────────────────────────────────────────
+
+    @staticmethod
+    def _css_from_entry(entry: dict) -> str:
+        """Build a CSS selector from a find() entry's tag+attrs."""
+        tag = entry.get("tag") or "input"
+        attrs = entry.get("attrs") or {}
+        parts = []
+        for k in ("name", "type", "value", "id"):
+            v = attrs.get(k)
+            if v:
+                parts.append(f'[{k}="{v}"]')
+        if not parts:
+            return ""
+        return f"{tag}{''.join(parts)}"
+
+    def _find_entry_selector(self, desc: str,
+                             roles: tuple = ()) -> Optional[str]:
+        """Resolve a description to a CSS selector via `find --name`."""
+        if not desc:
+            return None
+        ok, data = self.find(name=desc)
+        if not ok or not isinstance(data, dict):
+            return None
+        entries = data.get("entries") or []
+        for e in entries:
+            if roles and e.get("role") not in roles and e.get("tag") not in roles:
+                continue
+            sel = self._css_from_entry(e)
+            if sel:
+                return sel
+        return None
+
+    def _eval_click(self, target: str, loc: Optional[dict]) -> Optional[str]:
+        """Click an element via DOM .click(); returns detail or None."""
+        tgt, loc2 = self.split_target(target, loc)
+        if tgt and (tgt.isdigit() or tgt.startswith((".", "#", "[", "/"))):
+            sel = tgt if not tgt.isdigit() else None
+            if sel is None:
+                return None
+        else:
+            sel = self._find_entry_selector(
+                (loc2 or {}).get("name") or (target or ""))
+        if not sel:
+            return None
+        js = ("(function(){var el=document.querySelector("
+              f"{json.dumps(sel)});if(el){{el.click();return 'clicked '+el.tagName}}"
+              "return 'not found'})()")
+        ok, msg = self.eval_js(js)
+        if ok and "clicked" in (msg or "").lower():
+            return sel
+        return None
+
+    def _ensure_checked(self, target: str, loc: Optional[dict],
+                        want: bool) -> tuple[bool, str]:
+        """Ensure a checkbox/radio state via DOM click fallback."""
+        tgt, loc2 = self.split_target(target, loc)
+        desc = (loc2 or {}).get("name") or (target or "")
+        if tgt and tgt.isdigit():
+            return False, "index target unsupported for DOM fallback"
+        sel = self._find_entry_selector(
+            desc, roles=("checkbox", "radio", "switch", "input"))
+        if not sel:
+            return False, "no selector resolved"
+        js = (
+            "(function(){var el=document.querySelector("
+            f"{json.dumps(sel)});if(!el)return 'not found';"
+            f"if(!!el.checked==={str(want).lower()})return 'already';"
+            "el.click();return 'toggled:'+el.checked;})()"
+        )
+        ok, msg = self.eval_js(js)
+        if not ok:
+            return False, msg
+        m = (msg or "")
+        if "already" in m:
+            return True, "already in desired state"
+        if "toggled:true" in m and want:
+            return True, "checked via DOM eval"
+        if "toggled:false" in m and not want:
+            return True, "unchecked via DOM eval"
+        return False, f"unexpected state: {m[:80]}"
 
     def _element_args(self, target: str,
                       loc: Optional[dict]) -> tuple[str, list[str]]:
@@ -331,38 +418,52 @@ class OpenCliExecutor:
         desc = (loc2 or {}).get("name") or (target or "")
         return desc, args
 
+    _EDITABLE_CMDS = {"type", "fill", "select", "check", "uncheck", "upload"}
+
+    def _run_element(self, cmd: str, target: str = "",
+                     loc: Optional[dict] = None, tail: tuple = (),
+                     timeout: int = 30) -> dict:
+        """
+        Run an element-targeted opencli command. On locator failure, resolves
+        the description to a [N] index via `state` and retries once.
+        """
+        desc, args = self._element_args(target, loc)
+        env = self._run_browser([cmd] + args + list(tail), timeout=timeout)
+        if self._ok(env):
+            return env
+        err = self._msg(env)
+        idx = (self.find_index(desc, editable_only=cmd in self._EDITABLE_CMDS)
+               if desc else None)
+        if idx is not None:
+            env2 = self._run_browser([cmd, str(idx)] + list(tail),
+                                     timeout=timeout)
+            if self._ok(env2):
+                env2.setdefault("data", {})
+                if isinstance(env2.get("data"), dict):
+                    env2["data"]["_via_index"] = idx
+                return env2
+            err += f"; index retry: {self._msg(env2)}"
+        return {"ok": False, "error": {"message": err}}
+
     def type_text(self, text: str, target: str = "",
                   loc: Optional[dict] = None) -> tuple[bool, str]:
-        desc, args = self._element_args(target, loc)
-        env = self._run_browser(["type"] + args + [text], timeout=30)
+        env = self._run_element("type", target, loc, tail=(text,))
         if self._ok(env):
-            return True, f"Typed {len(text)} chars"
-        err = self._msg(env)
-        idx = self.find_index(desc, editable_only=True) if desc else None
-        if idx is not None:
-            env = self._run_browser(["type", str(idx), text], timeout=30)
-            if self._ok(env):
-                return True, f"Typed {len(text)} chars (via index {idx})"
-            err += f"; index retry: {self._msg(env)}"
-        return False, err
+            idx = ((self._data(env) or {}).get("_via_index")
+                   if isinstance(self._data(env), dict) else None)
+            suffix = f" (via index {idx})" if idx is not None else ""
+            return True, f"Typed {len(text)} chars{suffix}"
+        return False, self._msg(env)
 
     def fill(self, text: str, target: str = "",
              loc: Optional[dict] = None) -> tuple[bool, str]:
         """Set input value exactly and verify (better than type for forms)."""
-        desc, args = self._element_args(target, loc)
-        env = self._run_browser(["fill"] + args + [text], timeout=30)
+        env = self._run_element("fill", target, loc, tail=(text,))
         if self._ok(env):
             data = self._data(env) or {}
             verified = "verified" if data.get("verified") else "unverified"
             return True, f"Filled field ({verified})"
-        err = self._msg(env)
-        idx = self.find_index(desc, editable_only=True) if desc else None
-        if idx is not None:
-            env = self._run_browser(["fill", str(idx), text], timeout=30)
-            if self._ok(env):
-                return True, f"Filled field via index {idx}"
-            err += f"; index retry: {self._msg(env)}"
-        return False, err
+        return False, self._msg(env)
 
     def keys(self, key: str) -> tuple[bool, str]:
         env = self._run_browser(["keys", key], timeout=15)
@@ -376,40 +477,44 @@ class OpenCliExecutor:
         return self._ok(env), self._msg(env)
 
     def hover(self, target: str = "", loc: Optional[dict] = None) -> tuple[bool, str]:
-        args = ["hover"] + self._locator_args(loc or {})
-        if target:
-            args.append(str(target))
-        env = self._run_browser(args, timeout=20)
+        env = self._run_element("hover", target, loc, timeout=20)
         return self._ok(env), self._msg(env)
 
     def select_option(self, option: str, target: str = "",
                       loc: Optional[dict] = None) -> tuple[bool, str]:
-        args = ["select"] + self._locator_args(loc or {})
-        if target:
-            args.append(str(target))
-        args.append(option)
-        env = self._run_browser(args, timeout=20)
+        env = self._run_element("select", target, loc, tail=(option,), timeout=20)
         return self._ok(env), self._msg(env)
 
     def check(self, target: str = "", loc: Optional[dict] = None,
               uncheck: bool = False) -> tuple[bool, str]:
-        cmd = "uncheck" if uncheck else "check"
-        args = [cmd] + self._locator_args(loc or {})
-        if target:
-            args.append(str(target))
-        env = self._run_browser(args, timeout=20)
-        return self._ok(env), self._msg(env)
+        env = self._run_element("uncheck" if uncheck else "check",
+                                target, loc, timeout=20)
+        if self._ok(env):
+            return True, self._msg(env)
+        err = self._msg(env)
+        ok, msg = self._ensure_checked(target, loc, want=not uncheck)
+        if ok:
+            return True, msg
+        return False, f"{err}; dom fallback: {msg}"
 
     def eval_js(self, js: str) -> tuple[bool, str]:
         env = self._run_browser(["eval", js], timeout=30)
-        return self._ok(env), self._msg(env)
+        if not self._ok(env):
+            return False, self._msg(env)
+        data = self._data(env)
+        # eval results that happen to be JSON objects get wrapped as data —
+        # unwrap them back to text
+        if isinstance(data, dict) and "result" in data:
+            return True, str(data["result"])
+        if isinstance(data, dict) and not any(
+                k in data for k in ("text", "entries", "tabs", "page",
+                                    "clicked", "typed", "filled", "selected")):
+            return True, json.dumps(data, ensure_ascii=False)
+        return True, self._msg(env)
 
     def upload(self, files: list[str], target: str = "") -> tuple[bool, str]:
-        args = ["upload"]
-        if target:
-            args.append(target)
-        args += files
-        env = self._run_browser(args, timeout=30)
+        env = self._run_element("upload", target, None,
+                                tail=tuple(files), timeout=30)
         return self._ok(env), self._msg(env)
 
     def drag(self, source: str, target: str) -> tuple[bool, str]:
