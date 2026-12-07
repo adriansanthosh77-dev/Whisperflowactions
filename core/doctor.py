@@ -150,6 +150,23 @@ def check_agent_desktop() -> Check:
         return Check("agent-desktop", True, f"check skipped: {e}")
 
 
+def check_opencli() -> Check:
+    """Optional: opencli CLI powers web_* in-page browser actions."""
+    try:
+        from executors.opencli_executor import get_opencli
+        web = get_opencli()
+        if not web.is_available():
+            return Check("opencli", True,
+                         "not installed (optional) — web_* ops disabled; "
+                         "install: npm i -g @jackwener/opencli")
+        env = web.status()
+        ok = web._ok(env)
+        return Check("opencli", ok, web._msg(env)[:120] if not ok else
+                     f"connected (session '{web.session}')")
+    except Exception as e:
+        return Check("opencli", True, f"check skipped: {e}")
+
+
 def check_system() -> Check:
     """Cross-platform OS and hardware summary."""
     bits = "64bit" if sys.maxsize > 2 ** 32 else "32bit"
@@ -194,6 +211,7 @@ def run_checks() -> list[Check]:
         check_ollama(),
         check_api_keys(),
         check_agent_desktop(),
+        check_opencli(),
     ]
 
 

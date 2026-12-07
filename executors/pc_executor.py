@@ -65,6 +65,11 @@ SAFE_OPERATIONS = {
     "desktop_snapshot", "desktop_find", "desktop_click", "desktop_type",
     "desktop_set_value", "desktop_task", "desktop_status", "desktop_launch",
     "desktop_list_apps", "desktop_press",
+    "web_open", "web_back", "web_get", "web_state", "web_find", "web_click",
+    "web_type", "web_fill", "web_extract", "web_eval", "web_keys", "web_press",
+    "web_scroll", "web_select", "web_check", "web_hover", "web_upload",
+    "web_drag", "web_dialog", "web_wait", "web_screenshot", "web_tab",
+    "web_task", "web_status", "web_close",
 }
 
 APP_COMMANDS = {
@@ -282,6 +287,8 @@ class PCExecutor:
                 return self._search_memory(intent).as_tuple()
             if op.startswith("desktop_"):
                 return self._desktop_action(op, intent).as_tuple()
+            if op.startswith("web_"):
+                return self._web_action(op, intent).as_tuple()
             # Check plugin operations
             from core.plugin_manager import get_plugin_manager
             plugin_handler = get_plugin_manager().get_operation_handler(op)
@@ -389,6 +396,194 @@ class PCExecutor:
     def _desktop_task_result(self, desk, step: dict, app) -> ExecutionResult:
         ok, msg = desk.run_task("", app=app, steps=[step])
         return ExecutionResult(ok, msg)
+
+    def _desktop_task_result_safe(self, step: dict,
+                                  intent: IntentResult,
+                                  prior: str = "") -> ExecutionResult:
+        """AX fallback for a failed web_* action; preserves original error."""
+        try:
+            from executors.agent_desktop_executor import get_agent_desktop
+            desk = get_agent_desktop()
+            if not desk.is_available():
+                return ExecutionResult(False, f"web action failed: {prior[:120]}")
+            app = intent.data.get("app") or intent.target or intent.app or None
+            ok, msg = desk.run_task("", app=app, steps=[step])
+            if ok:
+                return ExecutionResult(True, f"{msg} (via desktop AX)")
+            return ExecutionResult(False, f"web failed ({prior[:80]}); desktop: {msg[:100]}")
+        except Exception as e:
+            return ExecutionResult(False, f"fallback failed: {str(e)[:80]}")
+
+    def _web_action(self, op: str, intent: IntentResult) -> ExecutionResult:
+        """Route web_* operations to the opencli executor (in-page DOM control)."""
+        from executors.opencli_executor import get_opencli
+        web = get_opencli()
+
+        if not web.is_available():
+            return ExecutionResult(
+                False,
+                "opencli is not installed. Run: npm install -g @jackwener/opencli",
+            )
+
+        data = intent.data or {}
+        target = str(data.get("target") or intent.target or "")
+        text = str(data.get("text") or "")
+        query = str(data.get("query") or target)
+        url = str(data.get("url") or "")
+        loc = {k: data[k] for k in ("role", "name", "label", "text", "testid", "nth")
+               if data.get(k) is not None}
+        tgt, loc = web.split_target(target, loc)
+
+        if op == "web_status":
+            env = web.status()
+            return ExecutionResult(web._ok(env), web._msg(env))
+        if op == "web_open":
+            dest = url or target or query
+            ok, msg = web.open_url(dest, new_tab=bool(data.get("new_tab")))
+            return ExecutionResult(ok, msg)
+        if op == "web_back":
+            ok, msg = web.back()
+            return ExecutionResult(ok, msg)
+        if op == "web_get":
+            ok, msg = web.get(str(data.get("prop") or "url"))
+            return ExecutionResult(ok, msg)
+        if op == "web_state":
+            ok, msg = web.state()
+            return ExecutionResult(ok, msg[:1500] if ok else msg)
+        if op == "web_find":
+            ok, res = web.find(css=str(data.get("css") or ""),
+                               role=str(data.get("role") or ""),
+                               name=str(data.get("name") or query),
+                               text=str(data.get("find_text") or ""),
+                               label=str(data.get("label") or ""),
+                               testid=str(data.get("testid") or ""))
+            if not ok:
+                return ExecutionResult(False, str(res)[:200])
+            entries = (res or {}).get("entries") if isinstance(res, dict) else res
+            count = (res or {}).get("matches_n") if isinstance(res, dict) else len(entries or [])
+            preview = "; ".join(
+                str(e.get("text") or e.get("selector") or e)[:40]
+                for e in (entries or [])[:8]
+            )
+            return ExecutionResult(True, f"Found {count} element(s): {preview}",
+                                   observed_state={"matches": entries})
+        if op == "web_click":
+            if not tgt and not loc:
+                return ExecutionResult(False, "web_click needs a target or locator")
+            ok, msg = web.click(tgt, loc or None)
+            if not ok:
+                # page DOM missed it — maybe browser chrome/native UI; try AX
+                step = {"action": "click", "target": target or str(loc)}
+                return self._desktop_task_result_safe(step, intent, msg)
+            return ExecutionResult(ok, msg)
+        if op == "web_type":
+            if not text:
+                return ExecutionResult(False, "web_type needs text to type")
+            ok, msg = web.type_text(text, tgt, loc or None)
+            if not ok:
+                step = {"action": "type", "target": target or str(loc),
+                        "text": text}
+                return self._desktop_task_result_safe(step, intent, msg)
+            return ExecutionResult(ok, msg)
+        if op == "web_fill":
+            value = text or str(data.get("value") or "")
+            if not value:
+                return ExecutionResult(False, "web_fill needs a value")
+            ok, msg = web.fill(value, tgt, loc or None)
+            return ExecutionResult(ok, msg)
+        if op == "web_extract":
+            ok, res = web.extract(selector=str(data.get("selector") or ""))
+            if not ok:
+                return ExecutionResult(False, res.get("error", "extract failed"))
+            title = res.get("title", "")
+            content = res.get("content", "")
+            return ExecutionResult(True, f"{title}:\n{content[:800]}",
+                                   observed_state={"url": res.get("url"),
+                                                   "title": title,
+                                                   "chars": len(content)})
+        if op == "web_eval":
+            js = str(data.get("js") or data.get("script") or target)
+            if not js:
+                return ExecutionResult(False, "web_eval needs JavaScript")
+            ok, msg = web.eval_js(js)
+            return ExecutionResult(ok, msg[:800])
+        if op in ("web_keys", "web_press"):
+            combo = str(data.get("key") or data.get("combo") or target)
+            if not combo:
+                return ExecutionResult(False, "needs a key")
+            ok, msg = web.keys(combo)
+            return ExecutionResult(ok, msg)
+        if op == "web_scroll":
+            ok, msg = web.scroll(str(data.get("direction") or target or "down"))
+            return ExecutionResult(ok, msg)
+        if op == "web_select":
+            ok, msg = web.select_option(text or str(data.get("option") or tgt),
+                                        tgt if text else "", loc or None)
+            return ExecutionResult(ok, msg)
+        if op == "web_check":
+            ok, msg = web.check(tgt, loc or None,
+                                uncheck=bool(data.get("uncheck")))
+            return ExecutionResult(ok, msg)
+        if op == "web_hover":
+            ok, msg = web.hover(tgt, loc or None)
+            return ExecutionResult(ok, msg)
+        if op == "web_upload":
+            files = data.get("files") or ([target] if target else [])
+            ok, msg = web.upload([str(f) for f in files],
+                                 str(data.get("upload_target") or ""))
+            return ExecutionResult(ok, msg)
+        if op == "web_drag":
+            ok, msg = web.drag(tgt, str(data.get("drop_target") or ""))
+            return ExecutionResult(ok, msg)
+        if op == "web_dialog":
+            ok, msg = web.dialog(accept=not bool(data.get("dismiss")),
+                                 text=str(data.get("dialog_text") or ""))
+            return ExecutionResult(ok, msg)
+        if op == "web_wait":
+            ok, msg = web.wait_for(str(data.get("wait_kind") or "time"),
+                                   str(data.get("wait_value") or "3"),
+                                   int(data.get("timeout") or 15))
+            return ExecutionResult(ok, msg)
+        if op == "web_screenshot":
+            ok, msg = web.screenshot(str(data.get("path") or ""))
+            return ExecutionResult(ok, msg)
+        if op == "web_tab":
+            sub = str(data.get("tab_action") or data.get("sub") or target
+                      or "list").lower()
+            tid = str(data.get("tab_id") or "")
+            if sub in ("list", "ls"):
+                ok, res = web.tab_list()
+                if not ok:
+                    return ExecutionResult(False, str(res)[:200])
+                tabs = res if isinstance(res, list) else (res or {}).get("tabs", [])
+                desc = "; ".join(
+                    f"[{t.get('index', '?')}] {str(t.get('title', ''))[:30]} — {t.get('url', '')[:50]}"
+                    for t in tabs[:10]
+                )
+                return ExecutionResult(True, f"Tabs: {desc or 'none'}",
+                                       observed_state={"tabs": tabs})
+            if sub in ("new", "create", "open"):
+                ok, msg = web.tab_new(url or str(data.get("tab_url") or ""))
+                return ExecutionResult(ok, msg)
+            if sub in ("select", "switch", "focus"):
+                if not tid:
+                    return ExecutionResult(False, "tab select needs tab_id")
+                ok, msg = web.tab_select(tid)
+                return ExecutionResult(ok, msg)
+            if sub in ("close", "kill"):
+                ok, msg = web.tab_close(tid)
+                return ExecutionResult(ok, msg)
+            return ExecutionResult(False, f"unknown tab action: {sub}")
+        if op == "web_task":
+            goal = str(data.get("goal") or intent.raw_text or "")
+            steps = data.get("steps")
+            ok, msg = web.run_task(goal, steps=steps,
+                                   max_steps=int(data.get("max_steps", 8)))
+            return ExecutionResult(ok, msg)
+        if op == "web_close":
+            ok, msg = web.close()
+            return ExecutionResult(ok, msg)
+        return ExecutionResult(False, f"Unknown web action: {op}")
 
     def _chat_reflex(self, intent: IntentResult) -> ExecutionResult:
         mode = intent.data.get("mode", "draft")

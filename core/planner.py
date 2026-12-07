@@ -81,7 +81,36 @@ _R = {
     "desktop_type":      re.compile(r"^(?:type|enter|input|write)\s+[\"']?(.+?)[\"']?\s+(?:in|into|inside)\s+(.+?)\s+(?:in|on|inside)\s+(?:the\s+)?(.+?)(?:\s+app)?$", re.I),
     "desktop_status":    re.compile(r"^(?:desktop|computer)\s+status$", re.I),
     "desktop_apps":      re.compile(r"^(?:list|show|what)\s+(?:are\s+)?(?:the\s+)?(?:running\s+)?(?:apps|applications|windows)$", re.I),
+    # ── In-page web ops (opencli) — "on the page / in the browser" phrasing ──
+    "web_click":         re.compile(r"^(?:click|press|tap|select|choose|hit)\s+(.+?)\s+(?:on|in)\s+(?:the\s+)?(?:page|webpage|website|site|browser|tab)\s*$", re.I),
+    "web_type":          re.compile(r"^(?:type|enter|input|write)\s+[\"']?(.+?)[\"']?\s+(?:in|into|inside|to|on)\s+(.+?)\s+(?:on|in)\s+(?:the\s+)?(?:page|webpage|website|site|browser|tab)\s*$", re.I),
+    "web_fill":          re.compile(r"^(?:fill|set)\s+(.+?)\s+(?:to|as|=)\s+[\"']?(.+?)[\"']?\s+(?:on|in)\s+(?:the\s+)?(?:page|field|form)\s*$", re.I),
+    "web_read":          re.compile(r"^(?:read|extract|get|summarize|summary of|what does|tell me about)\s+(?:the\s+|this\s+)?(?:page|article|content|text|website|site)(?:\s+(?:say|says|content|text))?\s*$", re.I),
+    "web_keys":          re.compile(r"^(?:press|hit)\s+(enter|return|escape|esc|tab|space|backspace|delete|up|down|left|right|home|end|pageup|pagedown|f\d{1,2})\s+(?:on|in)\s+(?:the\s+)?(?:page|webpage|browser|site)\s*$", re.I),
+    "web_scroll":        re.compile(r"^scroll\s+(up|down|top|bottom)\s+(?:on\s+)?(?:the\s+)?(?:page|webpage|site)\s*$", re.I),
+    "web_tab":           re.compile(r"^(new tab|open new tab|close(?:\s+this|\s+the)?\s+tab|close tab|list tabs|show tabs|switch to tab\s+\S+|go to tab\s+\S+)(?:\s+(\S+))?\s*$", re.I),
+    "web_search_page":   re.compile(r"^search\s+(?:for\s+)?[\"']?(.+?)[\"']?\s+(?:on|in)\s+(?:the\s+)?(?:page|website|site|browser)\s*$", re.I),
+    "web_eval":          re.compile(r"^(?:run|execute|eval)\s+(?:js|javascript)\s+[\"']?(.+?)[\"']?\s*$", re.I),
+    "web_status":        re.compile(r"^(?:browser|web)\s+(?:status|state|session)$", re.I),
+    # ── Window chrome ops → agent-desktop ──
+    "new_window":        re.compile(r"^(?:open|create|new)\s+(?:a\s+)?new\s+window(?:\s+in\s+(.+?))?\s*$", re.I),
+    "close_window":      re.compile(r"^close\s+(?:this\s+|the\s+)?(?:window|browser|brave|chrome|edge|firefox)(?:\s+window)?\s*$", re.I),
+    "close_app_window":  re.compile(r"^close\s+(?:the\s+)?(?:window\s+of|app\s+)?(.+?)(?:\s+window)?\s*$", re.I),
 }
+
+# Apps whose "page content" is DOM — route click/type to opencli (web_*)
+# instead of agent-desktop AX when the user names a browser.
+_BROWSER_APPS = {
+    "brave", "brave browser", "brave.exe", "chrome", "google chrome",
+    "chrome.exe", "edge", "microsoft edge", "msedge", "msedge.exe",
+    "firefox", "arc", "opera", "vivaldi", "chromium", "browser", "web",
+    "the browser", "the webpage", "page", "the page", "webpage", "website",
+    "the website", "site", "the site", "tab", "the tab",
+}
+
+
+def _is_browser_app(app: str) -> bool:
+    return (app or "").strip().lower().rstrip(".") in _BROWSER_APPS
 
 
 def _resolve_ollama_model() -> str:
@@ -361,10 +390,27 @@ def _fast_plan(text: str) -> list[IntentResult]:
 
 
 
-    # Pattern: "type hello into the search box in brave" → desktop field entry
+    # Pattern: "type hello into the search box in brave" → field entry
+    # Browsers route to opencli (DOM); other apps to agent-desktop (AX).
     desk_type_early = _R["desktop_type"].match(raw)
     if desk_type_early:
         text, field, app = desk_type_early.groups()
+        if _is_browser_app(app):
+            return [
+                IntentResult(
+                    IntentType.PC_ACTION,
+                    "pc",
+                    "",
+                    {
+                        "operation": "web_type",
+                        "target": field.strip(),
+                        "text": text.strip(),
+                        "safety_level": "safe",
+                    },
+                    0.93,
+                    raw,
+                )
+            ]
         return [
             IntentResult(
                 IntentType.PC_ACTION,
@@ -392,6 +438,62 @@ def _fast_plan(text: str) -> list[IntentResult]:
                 0.98, raw,
             )
         ]
+
+    # ── Explicit in-page web commands (opencli) ──
+    # All patterns require page/tab/browser wording, so they can't collide
+    # with native-app or global-hotkey reflexes. Checked early so generic
+    # handlers ("press X", "summarize") don't swallow them.
+    _web_early = [
+        ("web_keys",      lambda m: {"operation": "web_keys", "key": m.group(1).lower()}),
+        ("web_scroll",    lambda m: {"operation": "web_scroll", "direction": m.group(1).lower()}),
+        ("web_click",     lambda m: {"operation": "web_click", "target": m.group(1).strip()}),
+        ("web_type",      lambda m: {"operation": "web_type", "text": m.group(1).strip(),
+                                     "target": m.group(2).strip()}),
+        ("web_fill",      lambda m: {"operation": "web_fill", "target": m.group(1).strip(),
+                                     "text": m.group(2).strip()}),
+        ("web_read",      lambda m: {"operation": "web_extract"}),
+        ("web_search_page", lambda m: {"operation": "web_task",
+            "goal": f"type {m.group(1).strip()} into the search box then press enter"}),
+        ("web_eval",      lambda m: {"operation": "web_eval", "js": m.group(1).strip()}),
+        ("web_status",    lambda m: {"operation": "web_status"}),
+    ]
+    for _wname, _wbuild in _web_early:
+        _wm = _R[_wname].match(raw)
+        if _wm:
+            _wdata = {"safety_level": "safe", **_wbuild(_wm)}
+            if _wname == "web_eval":
+                _wdata["safety_level"] = "confirm"
+            return [IntentResult(IntentType.PC_ACTION, "pc", "", _wdata,
+                                 0.92, raw)]
+
+    _wtm = _R["web_tab"].match(raw)
+    if _wtm:
+        _wverb, _wextra = _wtm.groups()
+        _wv = _wverb.lower()
+        # bare "new tab"/"close tab" stay on the global hotkey path — they
+        # work in any browser without an opencli session
+        if _wv in ("new tab", "open new tab") and not _wextra:
+            pass
+        elif _wv in ("new tab", "open new tab"):
+            _wd = {"operation": "web_tab", "tab_action": "new", "safety_level": "safe"}
+            _wd["url"] = _wextra
+            return [IntentResult(IntentType.PC_ACTION, "pc", "", _wd, 0.93, raw)]
+        elif _wv == "close tab":
+            pass
+        elif _wv.startswith("close"):
+            return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                                 {"operation": "web_tab", "tab_action": "close",
+                                  "safety_level": "safe"}, 0.93, raw)]
+        elif _wv in ("list tabs", "show tabs"):
+            return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                                 {"operation": "web_tab", "tab_action": "list",
+                                  "safety_level": "safe"}, 0.93, raw)]
+        _m2 = re.match(r"^(?:switch|go) to tab\s+(\S+)$", _wv)
+        if _m2 and _wextra:
+            return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                                 {"operation": "web_tab", "tab_action": "select",
+                                  "tab_id": _wextra, "safety_level": "safe"},
+                                 0.9, raw)]
 
     # Pattern: "summarize this", "give me a summary"
     if "summarize" in t or "summary" in t:
@@ -987,6 +1089,28 @@ def _fast_plan(text: str) -> list[IntentResult]:
     desk_click_match = _R["desktop_click"].match(raw)
     if desk_click_match:
         target, app = desk_click_match.groups()
+        app = app.strip()
+        # Browser apps: page content goes through opencli (DOM-level), which
+        # is far more reliable than the AX tree on heavy pages.
+        if _is_browser_app(app):
+            key_targets = {"enter", "tab", "escape", "backspace", "space", "delete"}
+            if target.strip().lower() in key_targets:
+                return [
+                    IntentResult(
+                        IntentType.PC_ACTION, "pc", "",
+                        {"operation": "web_keys", "key": target.strip().lower(),
+                         "safety_level": "safe"},
+                        0.92, raw,
+                    )
+                ]
+            return [
+                IntentResult(
+                    IntentType.PC_ACTION, "pc", "",
+                    {"operation": "web_click", "target": target.strip(),
+                     "app": app, "safety_level": "safe"},
+                    0.92, raw,
+                )
+            ]
         key_targets = {"enter", "tab", "escape", "backspace", "space", "delete"}
         if target.strip().lower() in key_targets:
             return [
@@ -1033,6 +1157,123 @@ def _fast_plan(text: str) -> list[IntentResult]:
                          {"operation": "desktop_list_apps", "safety_level": "safe"},
                          0.95, raw)
         ]
+
+    # ── In-page web ops (opencli) ──
+    web_keys_m = _R["web_keys"].match(raw)
+    if web_keys_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_keys", "key": web_keys_m.group(1).lower(),
+                              "safety_level": "safe"}, 0.93, raw)]
+
+    web_scroll_m = _R["web_scroll"].match(raw)
+    if web_scroll_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_scroll",
+                              "direction": web_scroll_m.group(1).lower(),
+                              "safety_level": "safe"}, 0.93, raw)]
+
+    web_click_m = _R["web_click"].match(raw)
+    if web_click_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_click",
+                              "target": web_click_m.group(1).strip(),
+                              "safety_level": "safe"}, 0.92, raw)]
+
+    web_type_m = _R["web_type"].match(raw)
+    if web_type_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_type",
+                              "text": web_type_m.group(1).strip(),
+                              "target": web_type_m.group(2).strip(),
+                              "safety_level": "safe"}, 0.92, raw)]
+
+    web_fill_m = _R["web_fill"].match(raw)
+    if web_fill_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_fill",
+                              "target": web_fill_m.group(1).strip(),
+                              "text": web_fill_m.group(2).strip(),
+                              "safety_level": "safe"}, 0.92, raw)]
+
+    web_read_m = _R["web_read"].match(raw)
+    if web_read_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_extract", "safety_level": "safe"},
+                             0.9, raw)]
+
+    web_tab_m = _R["web_tab"].match(raw)
+    if web_tab_m:
+        verb, extra = web_tab_m.groups()
+        v = verb.lower()
+        if v in ("new tab", "open new tab"):
+            data = {"operation": "web_tab", "tab_action": "new",
+                    "safety_level": "safe"}
+            if extra:
+                data["url"] = extra
+            return [IntentResult(IntentType.PC_ACTION, "pc", "", data, 0.93, raw)]
+        if v.startswith("close"):
+            data = {"operation": "web_tab", "tab_action": "close",
+                    "safety_level": "safe"}
+            return [IntentResult(IntentType.PC_ACTION, "pc", "", data, 0.93, raw)]
+        if v in ("list tabs", "show tabs"):
+            return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                                 {"operation": "web_tab", "tab_action": "list",
+                                  "safety_level": "safe"}, 0.93, raw)]
+        # switch/go to tab <n|id>
+        m2 = re.match(r"^(?:switch|go) to tab\s+(\S+)$", v)
+        if m2 and extra:
+            return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                                 {"operation": "web_tab", "tab_action": "select",
+                                  "tab_id": extra, "safety_level": "safe"},
+                                 0.9, raw)]
+
+    web_search_m = _R["web_search_page"].match(raw)
+    if web_search_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_task",
+                              "goal": f"type {web_search_m.group(1).strip()} into the search box then press enter",
+                              "safety_level": "safe"}, 0.9, raw)]
+
+    web_eval_m = _R["web_eval"].match(raw)
+    if web_eval_m:
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_eval",
+                              "js": web_eval_m.group(1).strip(),
+                              "safety_level": "confirm"}, 0.85, raw)]
+
+    if _R["web_status"].match(raw):
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "web_status", "safety_level": "safe"},
+                             0.95, raw)]
+
+    # ── Window chrome ops → agent-desktop ──
+    new_win_m = _R["new_window"].match(raw)
+    if new_win_m:
+        app = (new_win_m.group(1) or "").strip() or None
+        if app and _is_browser_app(app):
+            app = {"brave": "brave", "brave browser": "brave",
+                   "chrome": "chrome", "google chrome": "chrome",
+                   "edge": "edge", "microsoft edge": "edge"}.get(app.lower(), app)
+        return [IntentResult(IntentType.PC_ACTION, "pc", app or "",
+                             {"operation": "desktop_press", "app": app or "",
+                              "key": "ctrl+n", "safety_level": "safe"},
+                             0.93, raw)]
+
+    if _R["close_window"].match(raw):
+        # close the frontmost window regardless of app
+        return [IntentResult(IntentType.PC_ACTION, "pc", "",
+                             {"operation": "desktop_press", "app": "",
+                              "key": "alt+f4", "safety_level": "confirm"},
+                             0.9, raw)]
+
+    close_app_m = _R["close_app_window"].match(raw)
+    if close_app_m:
+        name = close_app_m.group(1).strip()
+        if name and name.lower() not in ("window", "browser", "this", "the"):
+            return [IntentResult(IntentType.PC_ACTION, "pc", name,
+                                 {"operation": "desktop_press", "app": name,
+                                  "key": "alt+f4", "safety_level": "confirm"},
+                                 0.9, raw)]
 
     unsupported_reflexes = {
         "pin tab", "mute tab", "unmute tab", "reader mode",
