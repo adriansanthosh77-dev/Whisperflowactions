@@ -129,6 +129,27 @@ def check_api_keys() -> Check:
     return Check("API keys", False, "no cloud provider keys configured")
 
 
+def check_agent_desktop() -> Check:
+    """Optional: agent-desktop CLI powers desktop_* PC actions."""
+    try:
+        from executors.agent_desktop_executor import get_agent_desktop
+        desk = get_agent_desktop()
+        if not desk.is_available():
+            return Check("agent-desktop", True,
+                         "not installed (optional) — desktop_* ops disabled; "
+                         "install: npm i -g agent-desktop")
+        env = desk.status()
+        data = env.get("data") or {}
+        perms = (data.get("permissions") or {}).get("accessibility", {})
+        state = perms.get("state", "?")
+        ver = data.get("version", "?")
+        ok = env.get("ok") and state == "granted"
+        return Check("agent-desktop", ok,
+                     f"v{ver} on {data.get('platform','?')}, accessibility={state}")
+    except Exception as e:
+        return Check("agent-desktop", True, f"check skipped: {e}")
+
+
 def check_system() -> Check:
     """Cross-platform OS and hardware summary."""
     bits = "64bit" if sys.maxsize > 2 ** 32 else "32bit"
@@ -172,6 +193,7 @@ def run_checks() -> list[Check]:
         check_gpu(),
         check_ollama(),
         check_api_keys(),
+        check_agent_desktop(),
     ]
 
 
