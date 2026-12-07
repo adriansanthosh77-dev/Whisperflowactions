@@ -73,6 +73,8 @@ class AgentDesktopExecutor:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 input=stdin_text,
             )
@@ -124,9 +126,13 @@ class AgentDesktopExecutor:
                 return w.get("id")
         return wins[0].get("id")
 
+    _BROWSERS = {"brave", "chrome", "msedge", "edge", "firefox", "arc",
+                 "opera", "vivaldi", "chromium", "brave.exe", "chrome.exe"}
+
     def snapshot(self, app: Optional[str] = None, interactive: bool = True,
                  compact: bool = True, surface: str = "window",
-                 window_id: Optional[str] = None) -> dict:
+                 window_id: Optional[str] = None,
+                 force_a11y: bool = False, include_bounds: bool = False) -> dict:
         """Return snapshot data dict (tree, ref_count, snapshot_id) or {}."""
         args = ["snapshot", "-i" if interactive else "", "--compact" if compact else "",
                 "--surface", surface]
@@ -135,18 +141,25 @@ class AgentDesktopExecutor:
             args += ["--app", app]
         if window_id:
             args += ["--window-id", window_id]
-        env = self._run(args, timeout=30)
+        if include_bounds:
+            args.append("--include-bounds")
+        if force_a11y:
+            args.append("--force-electron-a11y")
+        env = self._run(args, timeout=45)
         return env.get("data") or {} if env.get("ok") else {}
 
     def find(self, app: Optional[str], text: str = "", name: str = "",
              role: str = "", exact: bool = False, limit: int = 10,
-             window_id: Optional[str] = None) -> list[dict]:
+             window_id: Optional[str] = None,
+             timeout_ms: int = 0) -> list[dict]:
         """Find elements by text/name/role. Returns list of match dicts."""
         args = ["find"]
         if app:
             args += ["--app", app]
         if window_id:
             args += ["--window-id", window_id]
+        if timeout_ms:
+            args += ["--timeout-ms", str(timeout_ms)]
         if name:
             args += ["--name", name]
             if exact:
@@ -155,7 +168,7 @@ class AgentDesktopExecutor:
             args += ["--text", text]
         if role:
             args += ["--role", role]
-        env = self._run(args, timeout=30)
+        env = self._run(args, timeout=50)
         if not env.get("ok"):
             return []
         return (env.get("data") or {}).get("matches", [])[:limit]
@@ -207,6 +220,117 @@ class AgentDesktopExecutor:
         env = self._run(["scroll-to", ref], timeout=10)
         return env.get("ok", False), self._msg(env)
 
+    # ── physical fallback (headed) ────────────────────────────────────
+
+    def mouse_click_xy(self, x: float, y: float) -> tuple[bool, str]:
+        env = self._run(["mouse-click", "--headed", "--xy", f"{x:.0f},{y:.0f}"],
+                        timeout=15)
+        return env.get("ok", False), self._msg(env)
+
+    def mouse_wheel(self, x: float, y: float, dy: int = -5) -> tuple[bool, str]:
+        env = self._run(["mouse-wheel", "--headed", "--x", f"{x:.0f}",
+                         "--y", f"{y:.0f}", "--dy", str(dy)], timeout=15)
+        return env.get("ok", False), self._msg(env)
+
+    def clipboard_set(self, text: str) -> tuple[bool, str]:
+        env = self._run(["clipboard-set", "--stdin"], timeout=10,
+                        stdin_text=text)
+        if not env.get("ok"):
+            env = self._run(["clipboard-set", "--stdin", "--headed"],
+                            timeout=10, stdin_text=text)
+        return env.get("ok", False), self._msg(env)
+
+    def browser_navigate(self, url: str, app: str = "brave") -> tuple[bool, str]:
+        """
+        Navigate a browser via keyboard only — no element refs needed, so it
+        works even on pages whose AX tree is too large for ref resolution.
+        """
+        import time
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        self._run(["focus-window", "--app", app, "--headed"], timeout=15)
+        time.sleep(0.4)
+        ok, msg = self.clipboard_set(url)
+        if not ok:
+            return False, f"clipboard: {msg}"
+        for combo in ("ctrl+l", "ctrl+v", "return"):
+            ok, msg = self.press(combo, app=app)
+            if not ok:
+                return False, f"press {combo}: {msg}"
+            time.sleep(0.25)
+        return True, f"Navigated to {url}"
+
+    def physical_click_element(self, match: dict, app: Optional[str],
+                               target: str, max_rounds: int = 4
+                               ) -> tuple[bool, str]:
+        """
+        Click an element by screen coordinates. Used when AX ref resolution
+        fails (dense web pages). Scrolls it into view first if needed.
+        """
+        import time
+        bounds = match.get("bounds")
+        if not bounds:
+            return False, "no bounds for physical click"
+        # physical input only lands on the topmost window — raise it first
+        if app:
+            self._run(["focus-window", "--app", app, "--headed"], timeout=15)
+            time.sleep(0.4)
+        win = self._window_bounds(app)
+        log = []
+        for _ in range(max_rounds):
+            b = match.get("bounds") or bounds
+            cx = b["x"] + b["width"] / 2
+            cy = b["y"] + b["height"] / 2
+            # is the point inside the visible viewport?
+            if win:
+                top = win["y"] + 140   # approx chrome/toolbox height
+                bottom = win["y"] + win["height"] - 20
+                inside = top <= cy <= bottom and win["x"] <= cx <= win["x"] + win["width"]
+            else:
+                inside = True
+            if inside:
+                ok, msg = self.mouse_click_xy(cx, cy)
+                log.append(f"phys-click ({cx:.0f},{cy:.0f}): {'ok' if ok else msg}")
+                return ok, "; ".join(log)
+            # scroll toward it: wheel over the window center
+            wx = (win["x"] + win["width"] / 2) if win else cx
+            wy = (win["y"] + win["height"] / 2) if win else cy
+            direction = -5 if cy > (win["y"] + win["height"]) else 5
+            self.mouse_wheel(wx, wy, dy=direction)
+            time.sleep(0.8)
+            # re-locate the element after scrolling
+            again = self.find_best(app, target)
+            if not again or not again.get("bounds"):
+                return False, "; ".join(log) + "; element lost after scroll"
+            match = again
+            bounds = again["bounds"]
+        return False, "; ".join(log) + "; still off-screen after scrolling"
+
+    def _physical_type(self, match: dict, app: Optional[str], text: str,
+                       target: str) -> tuple[bool, str]:
+        """Focus a field by physical click, then paste text via clipboard."""
+        import time
+        ok, msg = self.physical_click_element(match, app, target)
+        if not ok:
+            return False, f"focus failed: {msg}"
+        time.sleep(0.2)
+        ok, msg = self.clipboard_set(text)
+        if not ok:
+            return False, f"clipboard failed: {msg}"
+        ok, msg = self.press("ctrl+v", app=app)
+        return ok, f"paste: {msg}" if ok else f"paste failed: {msg}"
+
+    def _window_bounds(self, app: Optional[str]) -> Optional[dict]:
+        """Bounds of the app's focused/first visible window."""
+        wins = [w for w in self.list_windows(app)
+                if w.get("bounds") and w.get("visible", True)]
+        if not wins:
+            return None
+        for w in wins:
+            if w.get("is_focused"):
+                return w["bounds"]
+        return wins[0]["bounds"]
+
     # ── smart task ────────────────────────────────────────────────────
 
     _GOAL_RE = re.compile(
@@ -240,6 +364,15 @@ class AgentDesktopExecutor:
             return {"action": "type", "target": m.group("target").strip(),
                     "text": m.group("text").strip()}
 
+        nav = re.match(r"^(?:go to|navigate to|visit)\s+(\S+)\s*$", goal, re.I)
+        if not nav:
+            nav = re.match(r"^open\s+(\S+)\s*$", goal, re.I)
+        if nav:
+            candidate = nav.group(1)
+            # "open" only navigates when it looks like a URL/domain
+            if "." in candidate or candidate.startswith(("http", "localhost")):
+                return {"action": "navigate", "url": candidate}
+
         m = self._GOAL_RE.match(goal)
         verb = (m.group("verb") or "click").lower()
         target = m.group("rest").strip(" .")
@@ -261,7 +394,7 @@ class AgentDesktopExecutor:
         value = str(match.get("value") or "").lower()
         hay = f"{name} {role_desc} {value}"
         t = target.lower().strip()
-        if not t:
+        if not t or not name.strip():
             return 0.0
         if t == name.strip():
             return 1.0
@@ -295,11 +428,16 @@ class AgentDesktopExecutor:
                     window_ids.append(extra)
             window_ids = window_ids[:4]
 
+        is_browser = bool(app) and app.lower() in self._BROWSERS
+        find_timeout = 25000 if is_browser else 0
+
         matches = []
         for w in window_ids:
-            found = self.find(app, text=target, limit=25, window_id=w)
+            found = self.find(app, text=target, limit=25, window_id=w,
+                              timeout_ms=find_timeout)
             if not found:
-                found = self.find(app, name=target, limit=25, window_id=w)
+                found = self.find(app, name=target, limit=25, window_id=w,
+                                  timeout_ms=find_timeout)
             matches.extend(found)
             if len(matches) >= 25:
                 break
@@ -318,13 +456,39 @@ class AgentDesktopExecutor:
                     break
         # only actionable elements have usable refs
         matches = [m for m in matches if m.get("ref_id")]
+        best = self._best_scored(matches, target)
+        if best is not None:
+            return best
+
+        # No usable match in chrome/native UI — try forced renderer a11y,
+        # which exposes web page content in Chromium browsers.
+        if app and app.lower() in self._BROWSERS:
+            snap = self.snapshot(app, interactive=True, compact=True,
+                                 window_id=wid, force_a11y=True,
+                                 include_bounds=True)
+            web = [m for m in self._collect_elements(snap.get("tree"))
+                   if m.get("ref_id")]
+            best = self._best_scored(web, target)
+            if best is not None:
+                return best
+        if not app:
+            snap = self.snapshot(None, interactive=True, compact=True,
+                                 force_a11y=True, include_bounds=True)
+            web = [m for m in self._collect_elements(snap.get("tree"))
+                   if m.get("ref_id")]
+            best = self._best_scored(web, target)
+            if best is not None:
+                return best
+        return None
+
+    def _best_scored(self, matches: list[dict], target: str
+                     ) -> Optional[dict]:
         scored = [(self._score_match(m, target), m) for m in matches]
         scored = [(s, m) for s, m in scored if s > 0]
         if not scored:
             return None
         scored.sort(key=lambda x: -x[0])
         best_score, best = scored[0]
-        # ambiguous if two near-equal top scores with different refs
         if len(scored) > 1 and scored[1][0] >= best_score - 0.05 \
                 and scored[1][1].get("ref_id") != best.get("ref_id"):
             logger.info(f"Ambiguous match for '{target}': "
@@ -347,6 +511,7 @@ class AgentDesktopExecutor:
                     "name": node.get("name") or "",
                     "role": node.get("role") or "",
                     "value": node.get("value"),
+                    "bounds": node.get("bounds"),
                     "interactive": True,
                 })
             for child in node.get("children") or []:
@@ -403,6 +568,15 @@ class AgentDesktopExecutor:
                     return False, "; ".join(log)
                 continue
 
+            if action == "navigate":
+                url = step.get("url") or target or text
+                browser = app if app else "brave"
+                ok, msg = self.browser_navigate(url, app=browser)
+                log.append(f"navigate {url}: {'ok' if ok else msg}")
+                if not ok:
+                    return False, "; ".join(log)
+                continue
+
             if action in ("launch", "open_app"):
                 ok, msg = self.launch(target or text, activate=True)
                 log.append(f"launch {target}: {'ok' if ok else msg}")
@@ -440,7 +614,13 @@ class AgentDesktopExecutor:
                     "setvalue" in (match.get("available_actions") or [])
                 ok, msg = self.type_text(ref, text, app=app,
                                          use_set_value=use_sv)
-                log.append(f"type into '{name}': {'ok' if ok else msg}")
+                if not ok and match.get("bounds"):
+                    # web fields: focus physically, then paste via clipboard
+                    ok, msg = self._physical_type(match, app, text, target)
+                    log.append(f"type into '{name}' (physical): "
+                               f"{'ok' if ok else msg}")
+                else:
+                    log.append(f"type into '{name}': {'ok' if ok else msg}")
             elif action in ("set_value", "set") and text:
                 ok, msg = self.type_text(ref, text, app=app, use_set_value=True)
                 log.append(f"set '{name}'='{text}': {'ok' if ok else msg}")
@@ -449,7 +629,12 @@ class AgentDesktopExecutor:
                 log.append(f"scroll to '{name}': {'ok' if ok else msg}")
             else:  # click family
                 ok, msg = self.click(ref, app=app)
-                log.append(f"click '{name}': {'ok' if ok else msg}")
+                if not ok and match.get("bounds"):
+                    # dense web pages: AX ref can't be re-identified — go physical
+                    ok, msg = self.physical_click_element(match, app, target)
+                    log.append(f"click '{name}' (physical): {'ok' if ok else msg}")
+                else:
+                    log.append(f"click '{name}': {'ok' if ok else msg}")
 
             if not ok:
                 return False, "; ".join(log)
