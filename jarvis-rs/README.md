@@ -1,0 +1,62 @@
+# jarvis-rs — JARVIS in Rust
+
+Incremental Rust port of the Python JARVIS (`../core`, `../executors`).
+Strategy: **parity by phases** — the Python pipeline keeps running until the
+Rust binary covers everything; ops are designed to be interchangeable.
+
+## Status
+
+| Phase | Scope | State |
+|---|---|---|
+| 1 | Workspace, op model, CLI subprocess layer | ✅ done |
+| 2 | Fast-plan regex layer (`core/planner.py::_fast_plan`) | ✅ ~80% of deterministic single-step commands |
+| 3 | PC executor dispatch (`executors/pc_executor.py`) | ✅ native + agent-desktop + opencli + agent-reach + hex |
+| 4 | `jarvis` CLI: text → plan → execute → result | ✅ working, verified live |
+| 5 | MCP server (`rmcp`) | ⬜ pending |
+| 6 | HUD | ✅ already done — see `../rune-hud` |
+| 7 | Audio: STT / TTS / wake-word | ⬜ last & hardest (whisper.cpp / ONNX / sherpa-onnx) |
+
+## Layout
+
+- `crates/jarvis-core` — library: `op` (Op model mirroring `IntentResult.data`),
+  `plan` (fast-plan), `exec` (PcExecutor + cli/desktop/web/reach/native backends)
+- `crates/jarvis` — `jarvis` binary
+
+## Usage
+
+```
+cargo build --workspace
+./target/debug/jarvis.exe "open notepad"        # natural-language command
+./target/debug/jarvis.exe --plan "<cmd>"        # show planned ops, don't execute
+./target/debug/jarvis.exe --op '<json>'         # raw op object
+./target/debug/jarvis.exe status                # agent-desktop backend check
+```
+
+Op JSON shape = Python `IntentResult.data` plus `safety_level`. `--op` forces
+`safety_level=confirm` so guarded ops pass the executor's policy check.
+
+## Backend coverage
+
+- **native** (enigo + PowerShell): type/press/hotkey, ~40 window/browser/media
+  hotkeys, app launch (`cmd /c start` + alias table), shell folders, battery/
+  time/date/user/IP/resolution/health, brightness via WMI
+- **agent-desktop**: status, apps, task, click/type/set/press/launch
+- **opencli**: browser session `jarvis` — state/extract/eval/keys/scroll/tab/
+  task/goto + element ops with `[N]`-index fallback
+- **agent-reach**: status, transcribe (hex→cloud fallback), video_info,
+  subtitles, read_url, bili_search
+- **hex**: status, dictation start/stop/toggle, meetings list/search
+
+## Not yet ported (returns "not yet ported" or falls through to LLM planner)
+
+- LLM planner, teach mode, learned workflows, semantic matcher, memory
+- `delete`/`kill`/`rename_file` file-resolution paths, `screenshot`,
+  `find_file`, `search_memory`, night-light/focus-assist toggles
+- Reminder scheduling (op parses; no timer yet), chat/LLM replies
+- Multi-step conjunction commands ("X and then Y") — need the full planner
+
+## Build notes (Windows)
+
+Rust 1.99.1 via rustup; `cargo` at `~/.cargo/bin`. enigo/windows crates need
+the MSVC linker — run inside a vcvars64 dev prompt (VS BuildTools 2022 +
+Windows SDK 10.0.26100), same as `../rune-hud/build.bat`.

@@ -1,0 +1,512 @@
+//! Fast-plan layer — deterministic regex command parsing.
+//! Ports the high-coverage single-step paths from core/planner.py::_fast_plan.
+//! Multi-step/LLM planning is intentionally out of scope for the Rust v1.
+
+use crate::op::{Op, OpData};
+use fancy_regex::Regex;
+use std::sync::OnceLock;
+
+fn re(pat: &str) -> Regex {
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut m = cache.lock().unwrap();
+    if let Some(r) = m.get(pat) { return r.clone(); }
+    let r = Regex::new(pat).expect("bad regex");
+    m.insert(pat.to_string(), r.clone());
+    r
+}
+
+fn caps(rx: &Regex, t: &str) -> Option<Vec<String>> {
+    rx.captures(t).ok().flatten().map(|c| {
+        (0..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect()
+    })
+}
+
+fn clean_app(v: &str) -> String {
+    let v = v.trim().to_lowercase();
+    let v = v.strip_prefix("the ").or_else(|| v.strip_prefix("app ")).or_else(|| v.strip_prefix("website ")).unwrap_or(&v);
+    v.trim_matches(|c| c == ' ' || c == '.').to_string()
+}
+
+fn op(operation: &str, target: &str, data: OpData, confidence: f64, raw: &str) -> Op {
+    let mut d = data;
+    d.insert("safety_level".into(), "safe".into());
+    Op { raw: raw.to_string(), intent_type: "pc_action".into(), app: "pc".into(),
+         target: target.to_string(), data: d, confidence }
+}
+
+fn web_task(raw: &str, goal: String, extra: OpData) -> Op {
+    let mut d = extra;
+    d.insert("operation".into(), "web_task".into());
+    d.insert("goal".into(), goal.into());
+    d.insert("safety_level".into(), "safe".into());
+    Op { raw: raw.to_string(), intent_type: "browser_action".into(), app: "browser".into(),
+         target: String::new(), data: d, confidence: 0.95 }
+}
+
+/// App aliases → executable/shell target for native launch.
+fn app_target(app: &str) -> String {
+    let a = app.trim().to_lowercase();
+    let map: &[(&str, &str)] = &[
+        ("calculator", "calc.exe"), ("calc", "calc.exe"), ("notepad", "notepad.exe"),
+        ("paint", "mspaint.exe"), ("cmd", "cmd.exe"), ("terminal", "wt.exe"),
+        ("windows terminal", "wt.exe"), ("powershell", "powershell.exe"),
+        ("chrome", "chrome.exe"), ("edge", "msedge.exe"), ("brave", "brave.exe"),
+        ("brave browser", "brave.exe"), ("vscode", "code"), ("vs code", "code"),
+        ("visual studio code", "code"), ("explorer", "explorer.exe"),
+        ("discord", "discord.exe"), ("spotify", "spotify.exe"), ("slack", "slack.exe"),
+        ("whatsapp", "WhatsApp.exe"), ("telegram", "Telegram.exe"),
+        ("teams", "ms-teams:"), ("zoom", "zoom.exe"), ("word", "winword.exe"),
+        ("excel", "excel.exe"), ("powerpoint", "powerpnt.exe"), ("outlook", "outlook.exe"),
+        ("obs", "obs64.exe"), ("steam", "steam.exe"), ("firefox", "firefox.exe"),
+        ("settings", "ms-settings:"), ("task manager", "taskmgr.exe"),
+    ];
+    for (k, v) in map { if a == *k { return v.to_string(); } }
+    a
+}
+
+const COMMON_APPS: &[&str] = &[
+    "notepad", "calculator", "paint", "cmd", "terminal", "powershell", "code", "vscode",
+    "discord", "spotify", "chrome", "edge", "brave", "word", "excel", "powerpoint",
+    "outlook", "teams", "zoom", "obs", "steam", "firefox", "settings", "task manager",
+];
+
+/// The full deterministic fast-plan. Returns empty vec when the command needs
+/// the (unported) LLM planner.
+pub fn fast_plan(raw: &str) -> Vec<Op> {
+    let t = raw.trim().to_lowercase();
+    if t.is_empty() { return vec![]; }
+
+    // ── dictate into field (checked early — contains "type") ──
+    if let Some(c) = caps(&re(r"(?i)^dictate\s+(?:in|into|to)\s+(.+?)(?:\s+(?:and\s+)?say\s+)(.+)$"), &t) {
+        if c.len() >= 3 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "web_type".into());
+            d.insert("target".into(), c[1].clone().into());
+            d.insert("text".into(), c[2].clone().into());
+            return vec![op("web_type", "", d, 0.96, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^type\s+(.+?)\s+(?:in|into|to)\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            // "type hello in notepad" → type into app via desktop
+            let mut d = OpData::new();
+            d.insert("operation".into(), "desktop_type".into());
+            d.insert("app".into(), c[2].clone().into());
+            d.insert("field".into(), c[2].clone().into());
+            d.insert("text".into(), c[1].clone().into());
+            return vec![op("desktop_type", "", d, 0.94, raw)];
+        }
+    }
+
+    // ── switch to app/window ──
+    for pat in [r"(?i)^switch\s+(?:to\s+)?(?:the\s+)?(.+?)(?:\s+(?:window|app|tab))?$",
+                r"(?i)^go\s+to\s+(.+?)(?:\s+(?:window|app|tab))?$"] {
+        if let Some(c) = caps(&re(pat), &t) {
+            if c.len() >= 2 {
+                let app = clean_app(&c[1]);
+                if app.contains('.') && !app.ends_with(' ') {
+                    let mut d = OpData::new(); d.insert("app".into(), app.clone().into()); d.insert("url".into(), format!("https://{app}").into());
+                    return vec![op("launch_app", &app, d, 0.96, raw)];
+                }
+                let mut d = OpData::new();
+                d.insert("operation".into(), "switch_window".into());
+                d.insert("target".into(), app.clone().into());
+                return vec![op("switch_window", &app, d, 0.96, raw)];
+            }
+        }
+    }
+
+    // ── reach / hex ──
+    let reach_map: &[(&str, &str, usize)] = &[
+        (r"(?i)^(?:reach\s+)?status$", "reach_status", 0),
+        (r"(?i)^(?:agent-?reach\s+)?transcribe\s+(.+)$", "reach_transcribe", 1),
+        (r"(?i)^(?:video|yt)\s+info\s+(.+)$", "reach_video_info", 1),
+        (r"(?i)^(?:get\s+)?subtitles?\s+(?:for\s+|of\s+)?(.+)$", "reach_subtitles", 1),
+        (r"(?i)^read\s+(?:this\s+)?(?:url|link)\s+(.+)$", "reach_read_url", 1),
+        (r"(?i)^bili\s+search\s+(.+)$", "reach_bili_search", 1),
+        (r"(?i)^hex\s+status$", "hex_status", 0),
+        (r"(?i)^hex\s+dictation\s+(start|stop|toggle|cancel)(?:\s+(raw|as[- ]?text))?$", "hex_dictation", 1),
+        (r"(?i)^search\s+my\s+meetings\s+(?:for\s+)?(.+)$", "hex_meetings", 1),
+        (r"(?i)^(?:list|show)\s+my\s+meetings$", "hex_meetings", 0),
+        (r"(?i)^what\s+did\s+I\s+record\s+in\s+meetings\s+(?:about|for)\s+(.+)$", "hex_meetings", 1),
+    ];
+    for (pat, operation, group) in reach_map {
+        if let Some(c) = caps(&re(pat), &t) {
+            let mut d = OpData::new();
+            d.insert("operation".into(), (*operation).into());
+            d.insert("safety_level".into(), "safe".into());
+            if *group > 0 && c.len() > *group {
+                let val = &c[*group];
+                let key = match *operation {
+                    "reach_transcribe" => "source",
+                    "reach_video_info" | "reach_subtitles" | "reach_read_url" | "reach_bili_search" => "query",
+                    "hex_meetings" => "query",
+                    _ => "",
+                };
+                if !key.is_empty() {
+                    d.insert(key.into(), val.clone().into());
+                }
+            }
+            if *operation == "hex_dictation" {
+                d.insert("action".into(), c.get(1).cloned().unwrap_or_else(|| "toggle".into()).into());
+                let raw_flag = c.get(2).map(|s| s.contains("raw")).unwrap_or(false);
+                d.insert("raw".into(), raw_flag.to_string().into());
+            }
+            return vec![op(operation, "", d, 0.95, raw)];
+        }
+    }
+
+
+    // ── ordinal click ──
+    if let Some(c) = caps(&re(r"(?i)^click\s+(?:the\s+)?(first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "web_task".into());
+            d.insert("goal".into(), format!("click the {} {}", c[1], c[2]).into());
+            d.insert("action".into(), "click".into());
+            d.insert("ordinal".into(), c[1].clone().into());
+            d.insert("target".into(), c[2].clone().into());
+            return vec![op("web_task", "", d, 0.96, raw)];
+        }
+    }
+
+
+    // ── web element ops (click/type/fill X on page) ──
+    let web_pats: &[(&str, &str, &str)] = &[
+        (r"(?i)^click\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+(?:button|link|tab|icon|item|element))?$", "web_click", "target"),
+        (r"(?i)^press\s+(?:the\s+)?(.+?)(?:\s+(?:key|button))?$", "web_click", "target"),
+        (r#"(?i)^type\s+[\"']?(.+?)[\"']?\s+(?:in|into|to)\s+(?:the\s+)?(.+?)(?:\s+(?:field|box|input))?$"#, "web_type", "text"),
+        (r#"(?i)^fill\s+(?:in\s+)?(?:the\s+)?(.+?)\s+(?:with|as)\s+[\"']?(.+?)[\"']?$"#, "web_fill", "value"),
+        (r#"(?i)^search\s+(?:for\s+)?[\"']?(.+?)[\"']?$"#, "web_task", ""),
+        (r"(?i)^scroll\s+(down|up|to\s+top|to\s+bottom)$", "web_scroll", "direction"),
+        (r"(?i)^go\s+back$", "web_back", ""),
+        (r"(?i)^go\s+forward$", "web_forward", ""),
+        (r"(?i)^reload(?:\s+the\s+page)?$", "web_reload", ""),
+        (r"(?i)^read\s+(?:the\s+)?(?:page|this|it)$", "web_read", ""),
+        (r"(?i)^what(?:'s| is)\s+on\s+(?:the\s+)?(?:page|screen)$", "web_read", ""),
+        (r"(?i)^evaluate\s+(.+)$", "web_eval", "js"),
+        (r"(?i)^press\s+(enter|escape|tab|backspace|delete|up|down|left|right|space|f\d+)$", "web_keys", "key"),
+    ];
+    for (pat, operation, slot) in web_pats {
+        if let Some(c) = caps(&re(pat), &t) {
+            let mut d = OpData::new();
+            d.insert("operation".into(), (*operation).into());
+            d.insert("safety_level".into(), "safe".into());
+            match *operation {
+                "web_click" | "web_type" | "web_fill" => {
+                    // first group = element/field, last = value for type/fill
+                    let n = c.len();
+                    if n >= 3 && *operation != "web_click" {
+                        d.insert("target".into(), c[n - 2].clone().into());
+                        d.insert("text".into(), c[n - 1].clone().into());
+                        if *operation == "web_fill" { d.insert("value".into(), c[n - 1].clone().into()); }
+                    } else if n >= 2 {
+                        d.insert("target".into(), c[n - 1].clone().into());
+                    }
+                    return vec![op(operation, "", d, 0.93, raw)];
+                }
+                "web_scroll" => {
+                    d.insert("direction".into(), c[1].clone().into());
+                    return vec![op(operation, "", d, 0.95, raw)];
+                }
+                "web_keys" => {
+                    d.insert("key".into(), c[1].clone().into());
+                    return vec![op(operation, "", d, 0.95, raw)];
+                }
+                "web_eval" => {
+                    d.insert("js".into(), c[1].clone().into());
+                    return vec![op(operation, "", d, 0.90, raw)];
+                }
+                "web_task" => {
+                    let q = c[1].trim_matches(|ch| ch == '"' || ch == '\'').to_string();
+                    return vec![web_task(raw, format!("search for {q}"), OpData::new())];
+                }
+                _ => return vec![op(operation, "", d, 0.95, raw)],
+            }
+        }
+    }
+
+    // ── tab management ──
+    if caps(&re(r"(?i)^(?:open|new|create)\s+(?:a\s+|new\s+)?tab$"), &t).is_some() {
+        let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "new".into());
+        return vec![op("web_tab", "", d, 0.97, raw)];
+    }
+    if caps(&re(r"(?i)^(?:close|kill)\s+(?:this\s+|the\s+|current\s+)?tab$"), &t).is_some() {
+        let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "close".into());
+        return vec![op("web_tab", "", d, 0.97, raw)];
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:switch|go)\s+to\s+tab\s+(\d+)$"), &t) {
+        let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "switch".into()); d.insert("tab_id".into(), c[1].clone().into());
+        return vec![op("web_tab", "", d, 0.97, raw)];
+    }
+
+    // ── reminders ──
+    if let Some(c) = caps(&re(r"(?i)^remind\s+me\s+(?:in\s+)?(\d+)\s*(second|minute|min|hour|hr)s?\s+to\s+(.+)$"), &t) {
+        if c.len() >= 4 {
+            let amount: f64 = c[1].parse().unwrap_or(1.0);
+            let unit = c[2].to_lowercase();
+            let delay = if unit.starts_with("sec") { amount }
+                else if unit.starts_with("min") { amount * 60.0 }
+                else if unit.starts_with("hr") || unit.starts_with("hour") { amount * 3600.0 }
+                else { amount * 60.0 };
+            let mut d = OpData::new();
+            d.insert("operation".into(), "reminder".into());
+            d.insert("text".into(), c[3].clone().into());
+            d.insert("delay_seconds".into(), delay.into());
+            return vec![op("reminder", "", d, 0.98, raw)];
+        }
+    }
+
+    // ── "open X and search Y" → browser task ──
+    if let Some(c) = caps(&re(r"(?i)^open\s+(.+?)\s+and\s+search\s+(?:for\s+)?(.+)$"), &t) {
+        if c.len() >= 3 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "web_task".into());
+            d.insert("goal".into(), format!("search for {} on {}", c[2].trim_matches(|ch| ch=='.'), c[1]).into());
+            d.insert("action".into(), "search".into());
+            d.insert("query".into(), c[2].clone().into());
+            d.insert("app".into(), c[1].clone().into());
+            return vec![op("web_task", "", d, 0.95, raw)];
+        }
+    }
+
+    // ── find on page / find my file / memory search ──
+    if let Some(c) = caps(&re(r#"(?i)^find\s+[\"']?(.+?)[\"']?\s+(?:on|in)\s+(?:this|the)\s+page$"#), &t) {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "find_on_page".into());
+        d.insert("text".into(), c[1].clone().into());
+        return vec![op("find_on_page", &c[1], d, 0.95, raw)];
+    }
+    if let Some(c) = caps(&re(r"(?i)^find\s+my\s+(.+)$"), &t) {
+        if c.len() >= 2 && c[1].len() > 2 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "find_file".into());
+            d.insert("query".into(), c[1].clone().into());
+            return vec![op("find_file", &c[1], d, 0.92, raw)];
+        }
+    }
+    let memory_triggers = ["search my memory", "search memory", "recall", "what do you know about me",
+        "what do you remember", "what do you remember about me", "what have i done", "what did i do",
+        "what did i do yesterday", "what did i do last week", "remember that", "what do you know"];
+    if memory_triggers.contains(&t.as_str()) {
+        let scope = if t.contains("yesterday") { "yesterday" } else if t.contains("last week") { "last_week" } else { "all" };
+        let mut d = OpData::new();
+        d.insert("operation".into(), "search_memory".into());
+        d.insert("scope".into(), scope.into());
+        return vec![op("search_memory", "", d, 0.96, raw)];
+    }
+
+    // ── plain web search ──
+    if let Some(c) = caps(&re(r#"(?i)^(?:search|look\s+up|google|find)\s+(?:for\s+)?[\"']?(.+?)[\"']?(?:\s+(?:on|in)\s+(youtube|github|reddit|amazon|google))?$"#), &t) {
+        if c.len() >= 2 {
+            let q = c[1].trim_matches(|ch| ch == '"' || ch == '\'').to_string();
+            let site = c.get(2).cloned().unwrap_or_default();
+            let goal = if site.is_empty() { format!("search for {q} on google") } else { format!("search for {q} on {site}") };
+            return vec![web_task(raw, goal, OpData::new())];
+        }
+    }
+
+    // ── multi-step conjunction → needs LLM planner ──
+    if [" and ", " then ", " after that "].iter().any(|c| t.contains(c)) {
+        return vec![];
+    }
+
+    // ── chat reflexes ──
+    let chat_map: &[(&str, &str)] = &[
+        (r"(?i)^(?:good\s+)?morning(?:\s+jarvis)?$", "wake_routine"),
+        (r"(?i)^(?:hello|hi|hey|yo|sup)(?:\s+jarvis)?$", "greeting"),
+        (r"(?i)^(?:who\s+are\s+you|what\s+are\s+you|introduce\s+yourself)$", "identity"),
+        (r"(?i)^(?:status|system\s+status|how\s+are\s+you\s+doing)$", "status"),
+        (r"(?i)^what\s+(?:is\s+)?your\s+voice$", "voice_description"),
+        (r"(?i)^(?:thank\s+you|thanks|thx|appreciated)$", "gratitude"),
+    ];
+    for (pat, topic) in chat_map {
+        if caps(&re(pat), &t).is_some() {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "chat".into());
+            d.insert("topic".into(), (*topic).into());
+            return vec![op("chat", "", d, 0.99, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r#"(?i)^(?:jarvis[,\s]+)?(?:draft|write|reply|correct|rewrite)\s+[\"']?(.+?)[\"']?$"#), &t) {
+        if c.len() >= 2 {
+            let mode = if t.contains("reply") || t.contains("back") { "reply" } else if t.contains("correct") { "correct" } else { "draft" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), "chat_reflex".into());
+            d.insert("mode".into(), mode.into());
+            d.insert("text".into(), c[1].clone().into());
+            return vec![op("chat_reflex", "", d, 0.98, raw)];
+        }
+    }
+
+    // ── pc_reflexes table (exact matches) ──
+    let reflex: &[(&str, &str)] = &[
+        ("minimize", "minimize_window"), ("minimize window", "minimize_window"), ("minimise", "minimize_window"),
+        ("maximize", "maximize_window"), ("maximize window", "maximize_window"), ("maximise", "maximize_window"),
+        ("close window", "close_window"), ("close app", "close_window"), ("exit", "close_window"),
+        ("switch window", "switch_window"), ("switch app", "switch_window"), ("alt tab", "switch_window"),
+        ("snap left", "snap_left"), ("snap right", "snap_right"), ("snap window left", "snap_left"), ("snap window right", "snap_right"),
+        ("show desktop", "open_desktop"), ("hide everything", "open_desktop"), ("desktop", "open_desktop"),
+        ("take a screenshot", "screenshot"), ("take screenshot", "screenshot"), ("screenshot", "screenshot"),
+        ("increase brightness", "brightness_up"), ("brightness up", "brightness_up"),
+        ("decrease brightness", "brightness_down"), ("brightness down", "brightness_down"),
+        ("new tab", "new_tab"), ("open new tab", "new_tab"), ("close tab", "close_tab"), ("close current tab", "close_tab"),
+        ("reopen tab", "reopen_closed_tab"), ("undo close tab", "reopen_closed_tab"), ("duplicate tab", "duplicate_tab"),
+        ("next tab", "next_tab"), ("previous tab", "prev_tab"), ("reload", "reload"), ("refresh", "reload"),
+        ("refresh page", "reload"), ("reload page", "reload"), ("hard reload", "hard_reload"),
+        ("go back", "browser_back"), ("back", "browser_back"), ("go forward", "browser_forward"), ("forward", "browser_forward"),
+        ("address bar", "focus_address_bar"), ("focus address bar", "focus_address_bar"),
+        ("zoom in", "zoom_in"), ("zoom out", "zoom_out"), ("reset zoom", "zoom_reset"),
+        ("copy url", "copy_current_url"), ("copy link", "copy_current_url"),
+        ("inspect", "inspect_element"), ("inspect element", "inspect_element"), ("console", "open_console"), ("dev tools", "open_console"),
+        ("history", "show_history"), ("bookmarks", "show_bookmarks"), ("downloads", "show_downloads"),
+        ("incognito", "open_incognito"), ("private window", "open_incognito"),
+        ("play", "media_play_pause"), ("pause", "media_play_pause"), ("play pause", "media_play_pause"),
+        ("next", "media_next"), ("next track", "media_next"), ("next song", "media_next"),
+        ("previous", "media_previous"), ("previous track", "media_previous"), ("previous song", "media_previous"),
+        ("volume up", "volume_up"), ("volume down", "volume_down"), ("mute", "mute"), ("unmute", "unmute"),
+        ("what time is it", "get_current_time"), ("what's the time", "get_current_time"), ("what time", "get_current_time"),
+        ("what date is it", "get_current_date"), ("what's the date", "get_current_date"), ("what day is it", "get_current_date"),
+        ("who am i", "get_current_user"), ("my username", "get_current_user"), ("my name", "get_current_user"),
+        ("what's my ip", "get_ip_address"), ("what is my ip", "get_ip_address"), ("my ip", "get_ip_address"),
+        ("system health", "get_system_health"), ("how's my pc", "get_system_health"),
+        ("battery status", "get_battery_status"), ("how much battery", "get_battery_status"),
+        ("empty recycle bin", "empty_recycle_bin"), ("empty trash", "empty_recycle_bin"),
+        ("open downloads", "open_downloads"), ("open documents", "open_documents"), ("open desktop", "open_desktop"),
+        ("open pictures", "open_pictures"), ("open videos", "open_videos"), ("open music", "open_music"),
+        ("open recent", "open_recent"), ("recent files", "open_recent"),
+        ("open settings", "open_settings"), ("settings", "open_settings"),
+        ("lock pc", "lock_pc"), ("lock my pc", "lock_pc"), ("lock computer", "lock_pc"),
+        ("minimize all", "open_desktop"), ("show all windows", "switch_window"),
+        ("copy", "copy"), ("paste", "paste"), ("undo", "undo"), ("redo", "redo"),
+        ("select all", "select_all"), ("save", "save_file"), ("save file", "save_file"),
+        ("bold", "text_bold"), ("italic", "text_italic"),
+        ("go to top", "go_to_top"), ("scroll to top", "go_to_top"), ("top of page", "go_to_top"),
+        ("go to bottom", "go_to_bottom"), ("scroll to bottom", "go_to_bottom"),
+        ("page down", "page_down"), ("page up", "page_up"), ("scroll down", "scroll_down"), ("scroll up", "scroll_up"),
+        ("fullscreen", "fullscreen"), ("full screen", "fullscreen"),
+        ("find on page", "find_on_page"), ("search this page", "find_on_page"),
+        ("toggle night light", "toggle_night_light"), ("night light", "toggle_night_light"),
+        ("focus assist", "toggle_focus_assist"),
+        ("open task manager", "open_task_manager"), ("task manager", "open_task_manager"),
+        ("close window please", "close_window"),
+    ];
+    // speed-dial URLs
+    let speed_dial: &[(&str, &str)] = &[
+        ("open youtube", "https://youtube.com"), ("open google", "https://google.com"),
+        ("open amazon", "https://amazon.com"), ("open netflix", "https://netflix.com"),
+        ("open facebook", "https://facebook.com"), ("open instagram", "https://instagram.com"),
+        ("open reddit", "https://reddit.com"), ("open twitter", "https://twitter.com"),
+        ("open x", "https://twitter.com"), ("open github", "https://github.com"),
+        ("open chatgpt", "https://chat.openai.com"), ("open linkedin", "https://linkedin.com"),
+        ("open wikipedia", "https://wikipedia.org"), ("open maps", "https://maps.google.com"),
+        ("open gmail", "https://gmail.com"), ("open outlook", "https://outlook.com"),
+        ("open discord web", "https://discord.com/app"), ("open spotify web", "https://open.spotify.com"),
+        ("open twitch", "https://twitch.tv"), ("open stackoverflow", "https://stackoverflow.com"),
+        ("open medium", "https://medium.com"), ("open quora", "https://quora.com"),
+        ("open pinterest", "https://pinterest.com"), ("open ebay", "https://ebay.com"),
+        ("open walmart", "https://walmart.com"), ("open apple", "https://apple.com"),
+        ("open microsoft", "https://microsoft.com"), ("open yahoo", "https://yahoo.com"),
+        ("open bing", "https://bing.com"), ("open duckduckgo", "https://duckduckgo.com"),
+        ("open drive", "https://drive.google.com"), ("open google drive", "https://drive.google.com"),
+        ("open meet", "https://meet.google.com"), ("open google meet", "https://meet.google.com"),
+        ("open photos web", "https://photos.google.com"), ("open deepseek", "https://chat.deepseek.com"),
+        ("open canva", "https://canva.com"), ("open grok", "https://x.com/i/grok"),
+        ("open suno", "https://suno.com"), ("open notebook lm", "https://notebooklm.google.com"),
+        ("open notebooklm", "https://notebooklm.google.com"), ("open eleven labs", "https://elevenlabs.io"),
+        ("open hugging face", "https://huggingface.co"), ("open grammarly", "https://grammarly.com"),
+        ("open replit", "https://replit.com"), ("open cursor", "https://cursor.sh"),
+        ("open google maps", "https://maps.google.com"), ("open google news", "https://news.google.com"),
+        ("open google translate", "https://translate.google.com"), ("open google calendar", "https://calendar.google.com"),
+        ("open google docs", "https://docs.google.com"), ("open google sheets", "https://sheets.google.com"),
+        ("open google slides", "https://slides.google.com"), ("open yahoo mail", "https://mail.yahoo.com"),
+        ("open proton mail", "https://mail.proton.me"),
+    ];
+    for (phrase, url) in speed_dial {
+        if t == *phrase {
+            let mut d = OpData::new();
+            d.insert("url".into(), (*url).into());
+            return vec![op("launch_app", "", d, 0.98, raw)];
+        }
+    }
+    for (phrase, operation) in reflex {
+        if t == *phrase {
+            let mut d = OpData::new();
+            d.insert("operation".into(), (*operation).into());
+            return vec![op(operation, "", d, 0.97, raw)];
+        }
+    }
+
+    // ── generic fallbacks ──
+    // open/launch <app>
+    if let Some(c) = caps(&re(r"(?i)^(?:open|launch|start|run)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|program))?$"), &t) {
+        if c.len() >= 2 {
+            let app = clean_app(&c[1]);
+            if app.contains('.') && !app.ends_with(' ') && (app.contains("http") || app.contains("www") || app.split('.').count() >= 2 && !COMMON_APPS.contains(&app.as_str())) {
+                let url = if app.starts_with("http") { app.clone() } else { format!("https://{app}") };
+                let mut d = OpData::new(); d.insert("url".into(), url.into());
+                return vec![op("launch_app", &app, d, 0.96, raw)];
+            }
+            if COMMON_APPS.contains(&app.as_str()) || app_target(&app) != app {
+                let mut d = OpData::new();
+                d.insert("operation".into(), "launch_app".into());
+                d.insert("app".into(), app_target(&app).into());
+                return vec![op("launch_app", &app, d, 0.96, raw)];
+            }
+            // unknown → google search like Python
+            return vec![web_task(raw, format!("search for {app} on google"), OpData::new())];
+        }
+    }
+    // "what time/date" covered by reflex; generic "open X folder/file"
+    if let Some(c) = caps(&re(r"(?i)^(?:open|show|launch)\s+(.+?)\s+(folder|directory)$"), &t) {
+        if c.len() >= 3 {
+            let path = format!("shell:mydocuments\\{}", c[1]);
+            let mut d = OpData::new();
+            d.insert("path".into(), path.into());
+            return vec![op("open_file", &c[1], d, 0.9, raw)];
+        }
+    }
+    // desktop app control
+    if let Some(c) = caps(&re(r"(?i)^desktop\s+(.+)$"), &t) {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "desktop_status".into());
+        return vec![op("desktop_status", "", d, 0.9, raw)];
+    }
+    // "in <app>, click/type X" desktop phrasing
+    if let Some(c) = caps(&re(r"(?i)^in\s+(.+?),\s*(?:click|press|tap)\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "desktop_click".into());
+            d.insert("app".into(), c[1].clone().into());
+            d.insert("target".into(), c[2].clone().into());
+            return vec![op("desktop_click", "", d, 0.92, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r#"(?i)^in\s+(.+?),\s*type\s+[\"']?(.+?)[\"']?$"#), &t) {
+        if c.len() >= 3 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "desktop_type".into());
+            d.insert("app".into(), c[1].clone().into());
+            d.insert("text".into(), c[2].clone().into());
+            return vec![op("desktop_type", "", d, 0.92, raw)];
+        }
+    }
+    // screenshot variants
+    if caps(&re(r"(?i)screenshot"), &t).is_some() {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "screenshot".into());
+        return vec![op("screenshot", "", d, 0.95, raw)];
+    }
+    // dictate/type raw text into focused window
+    if let Some(c) = caps(&re(r#"(?i)^(?:type|enter|write)\s+[\"']?(.+?)[\"']?$"#), &t) {
+        if c.len() >= 2 && c[1].chars().count() > 1 {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "type".into());
+            d.insert("text".into(), c[1].clone().into());
+            return vec![op("type", "", d, 0.90, raw)];
+        }
+    }
+
+    vec![]
+}
