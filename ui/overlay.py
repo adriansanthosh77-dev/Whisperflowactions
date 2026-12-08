@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 import tkinter as tk
 from enum import Enum
 from typing import Optional, Callable
@@ -192,17 +193,47 @@ class Overlay:
             creation_flags = 0
             if os.name == 'nt':
                 creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000
+            log_path = os.path.join(os.path.dirname(__file__), "..", "logs", "rune-hud.log")
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            self._hud_log = open(log_path, "ab", buffering=0)
             self._electron_process = subprocess.Popen(
-                [exe, f"--parent-pid={os.getpid()}"],
+                [exe, f"--parent-pid={os.getpid()}", f"--ws-port={self._ws_port}"],
                 creationflags=creation_flags,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=self._hud_log,
+                stderr=subprocess.STDOUT,
             )
+            self._watch_hud_process()
             logger.info("Rune HUD launched (native wgpu overlay).")
             return True
         except Exception as e:
             logger.error("Failed to launch rune-hud: %s", e)
             return False
+
+    def _watch_hud_process(self):
+        """Relaunch rune-hud if it crashes while the overlay is still alive."""
+        if getattr(self, "_hud_watcher_active", False):
+            return
+        self._hud_watcher_active = True
+
+        def _watch():
+            restarts = 0
+            while not self._stop_signal:
+                proc = self._electron_process
+                if proc is None:
+                    return
+                proc.wait()
+                if self._stop_signal:
+                    return
+                rc = proc.returncode
+                if restarts >= 3:
+                    logger.error("rune-hud exited (code %s) — gave up after 3 relaunches", rc)
+                    return
+                logger.warning("rune-hud exited (code %s) — relaunching (%d/3)", rc, restarts + 1)
+                time.sleep(2)
+                if not self._launch_rune_hud():
+                    return
+                restarts += 1
+        threading.Thread(target=_watch, daemon=True).start()
 
     def _launch_electron_hud(self) -> bool:
         hud_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "hud"))
@@ -268,6 +299,12 @@ class Overlay:
             except Exception:
                 pass
             self._electron_process = None
+        if getattr(self, "_hud_log", None):
+            try:
+                self._hud_log.close()
+            except Exception:
+                pass
+            self._hud_log = None
         if self.root:
             try:
                 self.root.destroy()
