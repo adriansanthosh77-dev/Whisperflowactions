@@ -4,6 +4,7 @@ pub mod exec;
 pub mod llm;
 pub mod op;
 pub mod plan;
+pub mod tts;
 
 pub use op::Op;
 

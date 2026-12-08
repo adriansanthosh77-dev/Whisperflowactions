@@ -14,7 +14,7 @@ Rust binary covers everything; ops are designed to be interchangeable.
 | 4 | `jarvis` CLI: text → plan → execute → result | ✅ working, verified live |
 | 5 | MCP server (`rmcp`) | ✅ `jarvis-mcp` — jarvis_run/plan/execute/status tools, stdio |
 | 6 | HUD | ✅ already done — see `../rune-hud` |
-| 7 | Audio: STT / TTS / wake-word | ⬜ last & hardest (whisper.cpp / ONNX / sherpa-onnx) |
+| 7 | Voice I/O | ✅ Hex dictation (Parakeet ASR) for STT; Edge neural TTS (`en-GB-RyanNeural`, WAV→SoundPlayer, System.Speech fallback) |
 
 ## Layout
 
@@ -32,6 +32,8 @@ cargo build --workspace
 ./target/debug/jarvis.exe --plan "<cmd>"        # show planned ops, don't execute
 ./target/debug/jarvis.exe --op '<json>'         # raw op object
 ./target/debug/jarvis.exe status                # agent-desktop backend check
+./target/debug/jarvis.exe say "hello"           # neural TTS (Edge voice)
+./target/debug/jarvis.exe listen                # Hex push-to-talk → plan → execute → speak
 ```
 
 Op JSON shape = Python `IntentResult.data` plus `safety_level`. `--op` forces

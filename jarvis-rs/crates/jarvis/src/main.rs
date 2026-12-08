@@ -18,7 +18,24 @@ fn main() {
         eprintln!("  jarvis --op '<json>'       execute a raw op object");
         eprintln!("  jarvis --plan \"<command>\" show planned ops (no execution)");
         eprintln!("  jarvis status             check CLI backend availability");
+        eprintln!("  jarvis say \"<text>\"       speak text (Edge neural voice)");
+        eprintln!("  jarvis listen             push-to-talk via Hex dictation → plan → execute → speak");
         std::process::exit(0);
+    }
+
+    if args[0] == "say" {
+        let text = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+        if text.is_empty() {
+            eprintln!("usage: jarvis say \"<text>\"");
+            std::process::exit(2);
+        }
+        let ok = jarvis_core::tts::speak(&text);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    if args[0] == "listen" {
+        listen_loop();
+        return;
     }
 
     if args[0] == "--plan" {
@@ -74,4 +91,85 @@ fn main() {
         failed |= !ok;
     }
     std::process::exit(if failed { 1 } else { 0 });
+}
+
+/// Push-to-talk voice loop: Hex dictation (Parakeet ASR) → transcript →
+/// plan → execute → spoken reply. Press Enter to end each dictation;
+/// empty transcript or "exit"/"quit" ends the loop.
+fn listen_loop() {
+    use jarvis_core::exec::reach::Reach;
+    let reach = Reach::new();
+    let executor = PcExecutor::new();
+
+    // Ensure Hex is up front so the first dictation isn't slow.
+    let st = reach.hex_status();
+    let hex_ok = st.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !hex_ok {
+        eprintln!("hex not available — install Hex or check `hex status`");
+        std::process::exit(1);
+    }
+
+    loop {
+        println!("\n🎙  Hex dictation starting — speak, then press Enter here to finish.");
+        let start = reach.hex_dictation("start", false);
+        if !start.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            eprintln!("dictation start failed: {}", jarvis_core::exec::cli::message_of(&start));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        }
+
+        // Wait for Enter (EOF on stdin ends the loop).
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => break,
+            Err(_) => break,
+            _ => {}
+        }
+
+        let stop = reach.hex_dictation("stop", false);
+        let transcript = extract_transcript(&stop);
+        let transcript = transcript.trim().to_string();
+        if transcript.is_empty() {
+            println!("(no speech heard)");
+            continue;
+        }
+        println!("🗣  \"{transcript}\"");
+        if matches!(transcript.to_lowercase().as_str(), "exit" | "quit" | "stop listening") {
+            println!("bye.");
+            break;
+        }
+
+        let ops = jarvis_core::plan(&transcript);
+        if ops.is_empty() {
+            println!("(no plan)");
+            jarvis_core::tts::speak_async("I couldn't plan that.");
+            continue;
+        }
+        let mut reply_parts = Vec::new();
+        let mut failed = false;
+        for op in &ops {
+            let (ok, msg) = executor.execute(op);
+            failed |= !ok;
+            reply_parts.push(msg);
+        }
+        let reply = reply_parts.join(". ");
+        println!("{} {}", if failed { "FAIL" } else { "OK" }, reply);
+        jarvis_core::tts::speak_async(&reply);
+    }
+}
+
+/// Pull the transcript text out of a `hex dictation stop --print` result.
+/// Returns "" when the call failed (no speech / not recording).
+fn extract_transcript(v: &serde_json::Value) -> String {
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+        return String::new();
+    }
+    for ptr in ["/data/text", "/message", "/result/text", "/data"] {
+        if let Some(s) = v.pointer(ptr).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
 }

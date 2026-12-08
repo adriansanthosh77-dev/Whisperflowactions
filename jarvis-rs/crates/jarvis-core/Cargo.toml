@@ -11,3 +11,5 @@ serde_json = "1"
 fancy-regex = "0.14"
 enigo = "0.2"
 ureq = { version = "2", features = ["json"] }
+msedge-tts = "0.4"
+rustls = { version = "0.23", features = ["ring"] }
