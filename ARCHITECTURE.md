@@ -33,7 +33,13 @@ memory_store.py          ← SQLite FTS5 fact memory + embedding column
 semantic_search.py       ← all-MiniLM-L6-v2 ONNX embedding engine (384-d)
 event_bus.py             ← lightweight pub/sub singleton
 workflow_graph.py        ← DAG executor for multi-step plans
-overlay.py               ← Electron HUD WebSocket bridge + openWakeWord + Tk fallback
+overlay.py               ← HUD WebSocket bridge (:9223) + openWakeWord + Tk fallback;
+                           launches rune-hud (native Rust/Rune wgpu overlay) first,
+                           then Electron HUD (ui/hud/), then Tk
+rune-hud/                ← Rust crate: Rune-framework always-on-top click-through
+                           overlay (orb + state colors + live text), WS client to
+                           :9223, parent-PID watch; build: cargo build --release
+                           inside VS dev env (vcvars64) — see rune-hud/README.md
 overwatch.py             ← Win32 window-title polling for proactive suggestions
 vision_engine.py         ← Moondream local vision (screenshots, OCR)
 tts_engine.py → tts_kokoro.py  ← Kokoro-82M via sherpa-onnx
@@ -73,7 +79,7 @@ orchestrator.py:__init__()
   ├── ActionRouter()
   ├── FeedbackStore()                    SQLite FTS5
   ├── BaseExecutor._reap_stale_pids()    kills orphaned browser processes
-  ├── Overlay (Electron HUD)             WebSocket server :9223
+  ├── Overlay (rune-hud / Electron HUD)  WebSocket server :9223
   ├── openWakeWord "hey jarvis"          starts in overlay async loop
   │
   ├── _startup_routine() [thread]:

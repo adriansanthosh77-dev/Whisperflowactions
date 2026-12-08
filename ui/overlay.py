@@ -163,10 +163,46 @@ class Overlay:
         self.sw = self.root.winfo_screenwidth()
         self.sh = self.root.winfo_screenheight()
 
-        if not self._launch_electron_hud():
+        if os.environ.get("RUNE_HUD", "1") != "0" and self._launch_rune_hud():
+            pass
+        elif not self._launch_electron_hud():
             self._create_tk_fallback()
 
         self.root.mainloop()
+
+    def _launch_rune_hud(self) -> bool:
+        """Native Rune (Rust/wgpu) HUD — preferred visual frontend.
+
+        Binary: $RUNE_HUD_BIN, else rune-hud/target/{release,debug}/rune-hud.exe.
+        Connects to this process's WebSocket on :9223 like the Electron HUD.
+        """
+        candidates = []
+        env_bin = os.environ.get("RUNE_HUD_BIN")
+        if env_bin:
+            candidates.append(env_bin)
+        base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "rune-hud", "target"))
+        for profile in ("release", "debug"):
+            for name in ("rune-hud.exe", "rune-hud"):
+                candidates.append(os.path.join(base, profile, name))
+        exe = next((c for c in candidates if os.path.isfile(c)), None)
+        if not exe:
+            logger.info("rune-hud binary not found — skipping native HUD")
+            return False
+        try:
+            creation_flags = 0
+            if os.name == 'nt':
+                creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000
+            self._electron_process = subprocess.Popen(
+                [exe, f"--parent-pid={os.getpid()}"],
+                creationflags=creation_flags,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            logger.info("Rune HUD launched (native wgpu overlay).")
+            return True
+        except Exception as e:
+            logger.error("Failed to launch rune-hud: %s", e)
+            return False
 
     def _launch_electron_hud(self) -> bool:
         hud_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "hud"))
