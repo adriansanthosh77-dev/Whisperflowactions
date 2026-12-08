@@ -49,7 +49,17 @@ Op JSON shape = Python `IntentResult.data` plus `safety_level`. `--op` forces
   subtitles, read_url, bili_search
 - **hex**: status, dictation start/stop/toggle, meetings list/search
 
-## Not yet ported (returns "not yet ported" or falls through to LLM planner)
+## Plan pipeline
+
+`jarvis_core::plan(text)` mirrors `Planner.plan()` ordering:
+1. `plan::fast_plan` — deterministic regex layer (~283 reflex triggers)
+2. `llm::plan_ollama` — Ollama `/api/chat` (same PLANNER_PROMPT, model
+   resolution, JSON-array extraction as Python; `OLLAMA_BASE_URL` /
+   `OLLAMA_MODEL` env vars honored; skipped in ~ms when Ollama is down)
+3. `llm::smart_fallback` — rule-based catch-alls (open/go-to/search/
+   click/type/summarize) + teach prompt, same as `_smart_fallback`
+
+## Not yet ported (returns "not yet ported" or falls through)
 
 - LLM planner, teach mode, learned workflows, semantic matcher, memory
 - `delete`/`kill`/`rename_file` file-resolution paths, `screenshot`,

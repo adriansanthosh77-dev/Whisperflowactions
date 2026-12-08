@@ -7,7 +7,6 @@
 //!   jarvis status                                       # backend availability
 
 use jarvis_core::exec::PcExecutor;
-use jarvis_core::plan::fast_plan;
 use jarvis_core::Op;
 use serde_json::Value;
 
@@ -24,9 +23,9 @@ fn main() {
 
     if args[0] == "--plan" {
         let text = args.get(1).map(|s| s.as_str()).unwrap_or("");
-        let ops = fast_plan(text);
+        let ops = jarvis_core::plan(text);
         if ops.is_empty() {
-            println!("(no fast-plan match — needs LLM planner)");
+            println!("(no plan produced)");
         } else {
             for op in &ops {
                 println!("{}", serde_json::to_string_pretty(op).unwrap());
@@ -63,9 +62,9 @@ fn main() {
 
     // Default: natural-language command.
     let text = args.join(" ");
-    let ops = fast_plan(&text);
+    let ops = jarvis_core::plan(&text);
     if ops.is_empty() {
-        println!("I don't have a deterministic plan for that yet — it would need the LLM planner (not ported).");
+        println!("No plan could be produced for that command.");
         std::process::exit(3);
     }
     let mut failed = false;

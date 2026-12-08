@@ -16,6 +16,10 @@ fn re(pat: &str) -> Regex {
     r
 }
 
+pub fn caps_pub(pat: &str, t: &str) -> Option<Vec<String>> {
+    caps(&re(pat), t)
+}
+
 fn caps(rx: &Regex, t: &str) -> Option<Vec<String>> {
     rx.captures(t).ok().flatten().map(|c| {
         (0..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect()

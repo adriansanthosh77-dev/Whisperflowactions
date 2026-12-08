@@ -7,7 +7,7 @@
 
 use jarvis_core::exec::PcExecutor;
 use jarvis_core::op::Op;
-use jarvis_core::plan::fast_plan;
+use jarvis_core::plan;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Content, ErrorData as McpError, ServerInfo};
@@ -51,7 +51,7 @@ impl JarvisMcp {
 
     #[tool(description = "Run a natural-language JARVIS command: plan it, then execute every step. Returns per-step results.")]
     async fn jarvis_run(&self, params: Parameters<RunParams>) -> Result<CallToolResult, McpError> {
-        let ops = fast_plan(&params.0.command);
+        let ops = plan(&params.0.command);
         if ops.is_empty() {
             return Ok(CallToolResult::success(vec![Content::text(
                 "No deterministic plan — this command needs the LLM planner (not ported to Rust yet).".to_string(),
@@ -76,7 +76,7 @@ impl JarvisMcp {
 
     #[tool(description = "Dry-run: return the ops JARVIS would execute for a command, without executing them.")]
     async fn jarvis_plan(&self, params: Parameters<PlanParams>) -> Result<CallToolResult, McpError> {
-        let ops = fast_plan(&params.0.command);
+        let ops = plan(&params.0.command);
         if ops.is_empty() {
             return Ok(CallToolResult::success(vec![Content::text(
                 "No deterministic plan — needs the LLM planner.".to_string(),
