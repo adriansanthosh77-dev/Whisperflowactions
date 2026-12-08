@@ -107,4 +107,18 @@ def register_reach_tools(mcp):
         ok, msg = R.hex_meetings(query or "")
         return f"[{'OK' if ok else 'FAIL'}] {msg[:3000]}"
 
+    @mcp.tool(name="hex_dictation")
+    def hex_dictation(action: str = "toggle", raw: bool = False,
+                      as_text: bool = False) -> str:
+        """Control Hex dictation (push-to-talk via streaming Parakeet).
+        Starts Hex if it isn't running. `stop` transcribes and pastes into
+        the focused field; as_text returns the transcript instead.
+        Args:
+            action: start | stop | toggle | cancel
+            raw: Skip Hex's per-app Output processing steps.
+            as_text: With stop, print transcript instead of pasting.
+        """
+        ok, msg = R.hex_dictation(action, raw=raw, as_text=as_text)
+        return f"[{'OK' if ok else 'FAIL'}] {msg[:2000]}"
+
     logger.info("Registered 9 reach tools (agent-reach + hex)")

@@ -270,9 +270,13 @@ IntentResult → ActionRouter.route(intent, ctx):
   │         transcribe video/podcast audio, YouTube/B站 metadata &
   │         subtitles, Jina Reader page reads — media & cross-platform)
   │       hex_* ops → same executor (Hex dictation app CLI: status,
-  │         recorded-meeting search; `transcribe` falls back to local
-  │         `hex transcribe` — Parakeet on-device, no API key — when
-  │         agent-reach has no Groq/OpenAI key)
+  │         recorded-meeting search, dictation start/stop/toggle;
+  │         `transcribe` falls back to local `hex transcribe` —
+  │         Parakeet on-device, no API key — when agent-reach has
+  │         no Groq/OpenAI key)
+  │       hex mcp bridge (mcp_server/tools_hex.py): spawns `hex mcp`
+  │         stdio server on a daemon thread and proxies its read-only
+  │         meeting tools (list/show/chapters/search) into JARVIS MCP
   │
   ├── IntentType.BROWSER_ACTION / OPEN_APP / SUMMARIZE
   │     → BaseExecutor._ensure_browser()

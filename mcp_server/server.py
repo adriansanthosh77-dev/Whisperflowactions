@@ -26,6 +26,7 @@ from mcp_server.tools_composio import register_composio_tools
 from mcp_server.tools_desktop import register_desktop_tools
 from mcp_server.tools_web import register_web_tools
 from mcp_server.tools_reach import register_reach_tools
+from mcp_server.tools_hex import register_hex_mcp_tools
 from mcp_server.resources import register_resources
 from mcp_server.prompts import register_prompts
 
@@ -45,6 +46,10 @@ def create_mcp_server(name="JARVIS Reflex MCP") -> "FastMCP":
     register_desktop_tools(mcp)
     register_web_tools(mcp)
     register_reach_tools(mcp)
+    try:
+        register_hex_mcp_tools(mcp)
+    except Exception as e:
+        logger.warning("hex mcp bridge unavailable: %s", e)
 
     # Register resources
     register_resources(mcp)

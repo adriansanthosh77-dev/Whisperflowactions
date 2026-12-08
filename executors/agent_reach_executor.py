@@ -223,6 +223,42 @@ class AgentReachExecutor:
         ok = env.get("ok", False) or '"version"' in out
         return ok, (out or env.get("error") or "")[:500]
 
+    def hex_dictation(self, action: str = "toggle", raw: bool = False,
+                      as_text: bool = False) -> tuple[bool, str]:
+        """
+        Drive Hex's hold-key dictation (`hex dictation <action>`).
+        Hex records, transcribes with streaming Parakeet, and pastes into
+        the focused field — JARVIS's push-to-talk path with a better ASR.
+        `as_text` (stop only) prints the transcript instead of pasting.
+        """
+        action = (action or "toggle").lower()
+        if action not in ("start", "stop", "toggle", "cancel"):
+            return False, f"bad dictation action: {action}"
+        if not self._hex:
+            return False, "hex not installed"
+
+        def _cmd() -> list[str]:
+            cmd = [self._hex, "dictation", action]
+            if raw:
+                cmd.append("--raw")
+            if as_text and action == "stop":
+                cmd.append("--print")
+            return cmd
+
+        env = self._run(_cmd(), timeout=120)
+        out = (env.get("stdout") or "").strip()
+        err = env.get("error") or env.get("stderr") or ""
+        # dictation needs the running app — start it once and retry
+        if not env.get("ok") and ("not running" in err.lower()
+                                  or "isn't running" in err.lower()):
+            self._run([self._hex, "start"], timeout=60)
+            env = self._run(_cmd(), timeout=120)
+            out = (env.get("stdout") or "").strip()
+            err = env.get("error") or env.get("stderr") or ""
+        if not env.get("ok"):
+            return False, (err or out or "dictation failed")[:300]
+        return True, out or f"dictation {action} ok"
+
     def hex_meetings(self, query: str = "", limit: int = 5) -> tuple[bool, str]:
         """Search recorded meeting transcripts (hex meetings search/list)."""
         if not self._hex:

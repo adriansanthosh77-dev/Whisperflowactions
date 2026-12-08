@@ -108,6 +108,7 @@ _R = {
     "hex_status":        re.compile(r"^hex\s+(?:status|health|doctor)$", re.I),
     "hex_meetings":      re.compile(r"^(?:search\s+(?:my\s+)?meetings?\s+(?:for|about)\s+|what did i (?:say|record)(?:\s+in)?(?:\s+my)?\s*meetings?\s+(?:about|on|regarding)\s+|meetings?\s+(?:about|on|regarding)\s+)(.+?)\s*$", re.I),
     "hex_meetings_list": re.compile(r"^(?:list|show|what are|do i have)\s+(?:my\s+)?(?:hex\s+|recorded\s+)?meetings?\s*$", re.I),
+    "hex_dictation":     re.compile(r"^(?:(start|stop|toggle|cancel)\s+hex\s+dictation|hex\s+dictation\s+(start|stop|toggle|cancel))(?:\s+raw)?\s*$", re.I),
 }
 
 # Apps whose "page content" is DOM — route click/type to opencli (web_*)
@@ -530,6 +531,17 @@ def _fast_plan(text: str) -> list[IntentResult]:
                 _rdata["query"] = _rm.group(1).strip()
             return [IntentResult(IntentType.PC_ACTION, "pc", "", _rdata,
                                  0.9, raw)]
+
+    # "start hex dictation" / "hex dictation stop [raw]" — push-to-talk via
+    # Hex's streaming Parakeet; bare "dictation" stays with JARVIS's own mode
+    _dm = _R["hex_dictation"].match(raw)
+    if _dm:
+        _daction = (_dm.group(1) or _dm.group(2) or "toggle").lower()
+        _rdata = {"operation": "hex_dictation", "action": _daction,
+                  "raw": raw.lower().endswith(" raw"),
+                  "safety_level": "safe"}
+        return [IntentResult(IntentType.PC_ACTION, "pc", "", _rdata,
+                             0.9, raw)]
 
     # Pattern: "summarize this", "give me a summary"
     if "summarize" in t or "summary" in t:

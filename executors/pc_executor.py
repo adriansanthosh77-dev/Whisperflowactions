@@ -72,7 +72,7 @@ SAFE_OPERATIONS = {
     "web_task", "web_status", "web_close",
     "reach_status", "reach_transcribe", "reach_video_info", "reach_subtitles",
     "reach_read_url", "reach_bili_search", "reach_bili_info",
-    "hex_status", "hex_meetings",
+    "hex_status", "hex_meetings", "hex_dictation",
 }
 
 APP_COMMANDS = {
@@ -658,6 +658,12 @@ class PCExecutor:
             return ExecutionResult(ok, msg)
         if op == "hex_meetings":
             ok, msg = reach.hex_meetings(query or target)
+            return ExecutionResult(ok, msg[:1200] if ok else msg)
+        if op == "hex_dictation":
+            action = str(data.get("action") or "toggle")
+            ok, msg = reach.hex_dictation(
+                action, raw=bool(data.get("raw")),
+                as_text=bool(data.get("print")))
             return ExecutionResult(ok, msg[:1200] if ok else msg)
         return ExecutionResult(False, f"Unknown reach action: {op}")
 
