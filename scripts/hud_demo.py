@@ -18,11 +18,8 @@ seq = [
     (State.TEACHING, "Teach step 3/8: click -> Save", False),
     (State.IDLE, "SYSTEM READY", False),
 ]
-for st, msg, fs in seq:
-    ov.set_state(st, msg, fs)
-    print(f"HUD -> {st.name}: {msg}")
-    time.sleep(3)
-
-time.sleep(4)
-ov.stop()
-print("demo done")
+while True:
+    for st, msg, fs in seq:
+        ov.set_state(st, msg, fs)
+        print(f"HUD -> {st.name}: {msg}", flush=True)
+        time.sleep(3)

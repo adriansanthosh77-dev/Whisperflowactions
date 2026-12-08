@@ -149,7 +149,8 @@ fn setup(s: &mut State, _: Waker) {
         return;
     }
     watch_parent();
-    ws_loop(s.hud.clone());
+    let hud = s.hud.clone();
+    std::thread::spawn(move || ws_loop(hud));
     spinner(s.hud.clone());
 }
 
