@@ -104,6 +104,10 @@ _R = {
     "reach_read_url":    re.compile(r"^read\s+(https?://\S+)\s*$", re.I),
     "reach_bili_search": re.compile(r"^search\s+(?:bilibili|b站|bili)\s+(?:for\s+)?[\"']?(.+?)[\"']?\s*$", re.I),
     "reach_status":      re.compile(r"^(?:agent[\s-]?reach|reach)\s+(?:status|health|doctor)$", re.I),
+    # ── Hex dictation app: local ASR status + recorded meetings ──
+    "hex_status":        re.compile(r"^hex\s+(?:status|health|doctor)$", re.I),
+    "hex_meetings":      re.compile(r"^(?:search\s+(?:my\s+)?meetings?\s+(?:for|about)\s+|what did i (?:say|record)(?:\s+in)?(?:\s+my)?\s*meetings?\s+(?:about|on|regarding)\s+|meetings?\s+(?:about|on|regarding)\s+)(.+?)\s*$", re.I),
+    "hex_meetings_list": re.compile(r"^(?:list|show|what are|do i have)\s+(?:my\s+)?(?:hex\s+|recorded\s+)?meetings?\s*$", re.I),
 }
 
 # Apps whose "page content" is DOM — route click/type to opencli (web_*)
@@ -512,6 +516,9 @@ def _fast_plan(text: str) -> list[IntentResult]:
         ("reach_read_url",    "reach_read_url",    "url"),
         ("reach_bili_search", "reach_bili_search", "query"),
         ("reach_status",      "reach_status",      None),
+        ("hex_status",        "hex_status",        None),
+        ("hex_meetings",      "hex_meetings",      "query"),
+        ("hex_meetings_list", "hex_meetings",      None),
     ]
     for _rname, _rop, _rfield in _reach_map:
         _rm = _R[_rname].match(raw)

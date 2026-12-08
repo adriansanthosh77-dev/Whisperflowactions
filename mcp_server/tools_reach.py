@@ -92,4 +92,19 @@ def register_reach_tools(mcp):
         ok, msg = R.bili_info(bvid)
         return f"[{'OK' if ok else 'FAIL'}] {msg[:2000]}"
 
-    logger.info("Registered 7 reach tools (agent-reach)")
+    @mcp.tool(name="hex_status")
+    def hex_status() -> str:
+        """Check the Hex dictation app's status (local ASR backend)."""
+        ok, msg = R.hex_status()
+        return f"[{'OK' if ok else 'FAIL'}] {msg}"
+
+    @mcp.tool(name="hex_meetings")
+    def hex_meetings(query: Optional[str] = None) -> str:
+        """Search or list meetings recorded by the Hex dictation app.
+        Args:
+            query: Optional search terms; omit to list recent meetings.
+        """
+        ok, msg = R.hex_meetings(query or "")
+        return f"[{'OK' if ok else 'FAIL'}] {msg[:3000]}"
+
+    logger.info("Registered 9 reach tools (agent-reach + hex)")

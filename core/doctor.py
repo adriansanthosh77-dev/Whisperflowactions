@@ -173,9 +173,11 @@ def check_agent_reach() -> Check:
         from executors.agent_reach_executor import get_agent_reach
         reach = get_agent_reach()
         if not reach.is_available():
-            return Check("agent-reach", True,
-                         "not installed (optional) — reach_* ops disabled; "
-                         "install: uv tool install agent-reach")
+            msg = ("not installed (optional) — reach_* ops disabled; "
+                   "install: uv tool install agent-reach")
+            if reach.has_hex():
+                msg += "; hex present (hex_* ops + local transcribe OK)"
+            return Check("agent-reach", True, msg)
         return Check("agent-reach", True, reach.status())
     except Exception as e:
         return Check("agent-reach", True, f"check skipped: {e}")

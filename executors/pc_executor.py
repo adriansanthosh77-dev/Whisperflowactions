@@ -72,6 +72,7 @@ SAFE_OPERATIONS = {
     "web_task", "web_status", "web_close",
     "reach_status", "reach_transcribe", "reach_video_info", "reach_subtitles",
     "reach_read_url", "reach_bili_search", "reach_bili_info",
+    "hex_status", "hex_meetings",
 }
 
 APP_COMMANDS = {
@@ -291,7 +292,7 @@ class PCExecutor:
                 return self._desktop_action(op, intent).as_tuple()
             if op.startswith("web_"):
                 return self._web_action(op, intent).as_tuple()
-            if op.startswith("reach_"):
+            if op.startswith(("reach_", "hex_")):
                 return self._reach_action(op, intent, context).as_tuple()
             # Check plugin operations
             from core.plugin_manager import get_plugin_manager
@@ -595,7 +596,8 @@ class PCExecutor:
         from executors.agent_reach_executor import get_agent_reach
         reach = get_agent_reach()
 
-        if not reach.is_available():
+        if not reach.is_available() and not (
+                op.startswith("hex_") and reach.has_hex()):
             return ExecutionResult(
                 False,
                 "agent-reach not installed. Install: uv tool install agent-reach",
@@ -650,6 +652,12 @@ class PCExecutor:
             if not bvid:
                 return ExecutionResult(False, "need a BV id")
             ok, msg = reach.bili_info(bvid)
+            return ExecutionResult(ok, msg[:1200] if ok else msg)
+        if op == "hex_status":
+            ok, msg = reach.hex_status()
+            return ExecutionResult(ok, msg)
+        if op == "hex_meetings":
+            ok, msg = reach.hex_meetings(query or target)
             return ExecutionResult(ok, msg[:1200] if ok else msg)
         return ExecutionResult(False, f"Unknown reach action: {op}")
 
