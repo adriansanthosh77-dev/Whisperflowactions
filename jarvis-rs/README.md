@@ -14,7 +14,7 @@ Rust binary covers everything; ops are designed to be interchangeable.
 | 4 | `jarvis` CLI: text → plan → execute → result | ✅ working, verified live |
 | 5 | MCP server (`rmcp`) | ✅ `jarvis-mcp` — jarvis_run/plan/execute/status tools, stdio |
 | 6 | HUD | ✅ already done — see `../rune-hud` |
-| 7 | Voice I/O | ✅ Hex dictation (Parakeet ASR) for STT; Edge neural TTS (`en-GB-RyanNeural`, WAV→SoundPlayer, System.Speech fallback) |
+| 7 | Voice I/O | ✅ Hex dictation (Parakeet ASR) for STT; local neural TTS via sherpa-onnx — Supertonic-3 int8 (RTF ~0.6) + Pocket TTS int8 w/ voice cloning; Edge (`en-GB-RyanNeural`) + System.Speech fallbacks |
 
 ## Layout
 
@@ -32,7 +32,9 @@ cargo build --workspace
 ./target/debug/jarvis.exe --plan "<cmd>"        # show planned ops, don't execute
 ./target/debug/jarvis.exe --op '<json>'         # raw op object
 ./target/debug/jarvis.exe status                # agent-desktop backend check
-./target/debug/jarvis.exe say "hello"           # neural TTS (Edge voice)
+./target/debug/jarvis.exe say "hello"           # TTS (auto: local → Edge → System.Speech)
+./target/debug/jarvis.exe tts pocket "hi"        # force a backend (pocket|supertonic|edge|system)
+./target/debug/jarvis.exe tts status              # probe local model packs
 ./target/debug/jarvis.exe listen                # Hex push-to-talk → plan → execute → speak
 ```
 

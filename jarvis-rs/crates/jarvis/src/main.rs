@@ -33,6 +33,33 @@ fn main() {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
+    if args[0] == "tts" {
+        // jarvis tts [status|pocket|supertonic|edge|system] [text...]
+        let backend = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+        match backend {
+            "status" => {
+                println!("{}", serde_json::to_string_pretty(&jarvis_core::tts::status()).unwrap());
+            }
+            "pocket" | "supertonic" | "edge" | "system" => {
+                let text = args.get(2..).map(|s| s.join(" ")).unwrap_or_else(|| {
+                    "Systems nominal. All local speech models are online.".into()
+                });
+                let ok = match backend {
+                    "pocket" => jarvis_core::tts_sherpa::speak_pocket(&text),
+                    "supertonic" => jarvis_core::tts_sherpa::speak_supertonic(&text),
+                    "edge" => jarvis_core::tts::speak_with_backend(&text, "edge"),
+                    _ => Ok(()),
+                };
+                match backend {
+                    "system" => { jarvis_core::tts::speak_system(&text); }
+                    _ => { if let Err(e) = ok { eprintln!("tts {backend} failed: {e}"); std::process::exit(1); } }
+                }
+            }
+            other => { eprintln!("unknown tts backend '{other}'"); std::process::exit(2); }
+        }
+        return;
+    }
+
     if args[0] == "listen" {
         listen_loop();
         return;

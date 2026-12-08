@@ -16,7 +16,7 @@ fn voice_name() -> String {
     env::var("TTS_VOICE").unwrap_or_else(|_| "en-GB-RyanNeural".into())
 }
 
-fn play_wav(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn play_wav(bytes: &[u8]) -> Result<(), String> {
     let path = env::temp_dir().join(format!("jarvis_tts_{}.wav", std::process::id()));
     std::fs::File::create(&path)
         .and_then(|mut f| f.write_all(bytes))
@@ -52,14 +52,49 @@ fn speak_powershell(text: &str) {
     );
 }
 
-/// Speak text aloud. Edge neural voice first, System.Speech fallback.
+/// Speak text aloud. Backend order is controlled by JARVIS_TTS:
+///   pocket | supertonic | edge | system | auto (default)
+/// auto tries local sherpa-onnx models first, then Edge, then System.Speech.
 /// Returns true if audio was produced.
 pub fn speak(text: &str) -> bool {
     if text.trim().is_empty() {
         return false;
     }
-    if edge_speak(text).is_ok() {
-        return true;
+    match env::var("JARVIS_TTS").unwrap_or_else(|_| "auto".into()).as_str() {
+        "pocket" => {
+            if crate::tts_sherpa::speak_pocket(text).is_ok() {
+                return true;
+            }
+        }
+        "supertonic" => {
+            if crate::tts_sherpa::speak_supertonic(text).is_ok() {
+                return true;
+            }
+        }
+        "edge" => {
+            if edge_speak(text).is_ok() {
+                return true;
+            }
+        }
+        "system" => {
+            speak_powershell(text);
+            return true;
+        }
+        _ => {
+            for backend in crate::tts_sherpa::available() {
+                let ok = match backend {
+                    "pocket" => crate::tts_sherpa::speak_pocket(text).is_ok(),
+                    "supertonic" => crate::tts_sherpa::speak_supertonic(text).is_ok(),
+                    _ => false,
+                };
+                if ok {
+                    return true;
+                }
+            }
+            if edge_speak(text).is_ok() {
+                return true;
+            }
+        }
     }
     speak_powershell(text);
     true
@@ -84,6 +119,22 @@ fn edge_speak(text: &str) -> Result<(), String> {
     play_wav(&audio.audio_bytes)
 }
 
+pub(crate) fn play_wav_pub(bytes: &[u8]) -> Result<(), String> {
+    play_wav(bytes)
+}
+
+/// Direct backend call for the `jarvis tts <backend>` subcommand.
+pub fn speak_with_backend(text: &str, backend: &str) -> Result<(), String> {
+    match backend {
+        "edge" => edge_speak(text),
+        "system" => {
+            speak_powershell(text);
+            Ok(())
+        }
+        _ => Err(format!("unknown backend '{backend}'")),
+    }
+}
+
 /// Speak via a spawned thread so callers don't block (mirrors Python's
 /// daemon-thread TTS).
 pub fn speak_async(text: &str) {
@@ -93,10 +144,16 @@ pub fn speak_async(text: &str) {
     });
 }
 
+pub fn speak_system(text: &str) {
+    speak_powershell(text);
+}
+
 /// Status probe for doctor/status commands.
 pub fn status() -> serde_json::Value {
     json!({
         "tts_voice": voice_name(),
-        "tts_provider": if env::var("TTS_PROVIDER").unwrap_or_else(|_| "edge".into()) == "edge" { "edge" } else { "edge" },
+        "tts_provider": env::var("TTS_PROVIDER").unwrap_or_else(|_| "auto".into()),
+        "tts_backend_env": env::var("JARVIS_TTS").unwrap_or_else(|_| "auto".into()),
+        "local_tts": crate::tts_sherpa::probe(),
     })
 }

@@ -5,6 +5,7 @@ pub mod llm;
 pub mod op;
 pub mod plan;
 pub mod tts;
+pub mod tts_sherpa;
 
 pub use op::Op;
 
