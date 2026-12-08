@@ -141,6 +141,13 @@ impl PcExecutor {
             "save_file" => nat.hotkey(&["ctrl".into(), "s".into()]),
             "text_bold" => nat.hotkey(&["ctrl".into(), "b".into()]),
             "text_italic" => nat.hotkey(&["ctrl".into(), "i".into()]),
+            "text_underline" => nat.hotkey(&["ctrl".into(), "u".into()]),
+            "cut" => nat.hotkey(&["ctrl".into(), "x".into()]),
+            "indent" => nat.press("tab"),
+            "outdent" => nat.hotkey(&["shift".into(), "tab".into()]),
+            "text_strikethrough" | "text_highlight" | "insert_bullet_list" | "insert_numbered_list" => {
+                json!({"ok": false, "error": {"message": "no standard hotkey — app-specific formatting not yet ported"}})
+            }
             "open_task_manager" => nat.hotkey(&["ctrl".into(), "shift".into(), "escape".into()]),
             "lock_pc" => nat.hotkey(&["win".into(), "l".into()]),
             "scroll_down" | "page_down" => nat.press("pagedown"),
@@ -165,7 +172,7 @@ impl PcExecutor {
             // ── media / volume ──
             "volume_up" => nat.press("volume_up"),
             "volume_down" => nat.press("volume_down"),
-            "mute" | "unmute" => nat.press("volume_mute"),
+            "mute" | "unmute" | "volume_mute" => nat.press("volume_mute"),
             "media_play_pause" => nat.press("media_play_pause"),
             "media_next" => nat.press("media_next"),
             "media_previous" => nat.press("media_previous"),
@@ -196,8 +203,17 @@ impl PcExecutor {
             "get_screen_resolution" => nat.resolution(),
             "get_system_health" => nat.health(),
             "empty_recycle_bin" => nat.launch_app("shell:RecycleBinFolder"),
-            "toggle_night_light" | "toggle_focus_assist" => {
-                json!({"ok": false, "error": {"message": "not yet ported"}})
+            "toggle_night_light" => nat.launch_app("ms-settings:nightlight"),
+            "toggle_focus_assist" => nat.launch_app("ms-settings:quietmomentshome"),
+            "break_timer" => {
+                // Same contract as Python: remind in 5 min. Uses built-in
+                // System.Speech synthesis — no TTS dependency needed.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(300));
+                    let script = "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('Break time! Take a moment to rest your eyes.')";
+                    let _ = cli::run("powershell", &["-NoProfile", "-Command", script], std::time::Duration::from_secs(30), None);
+                });
+                json!({"ok": true, "message": "I'll remind you to take a break in 5 minutes."})
             }
 
             // ── brightness (WMI) ──

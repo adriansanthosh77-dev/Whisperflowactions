@@ -22,6 +22,20 @@ fn main() {
         std::process::exit(0);
     }
 
+    if args[0] == "--plan" {
+        let text = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        let ops = fast_plan(text);
+        if ops.is_empty() {
+            println!("(no fast-plan match — needs LLM planner)");
+        } else {
+            for op in &ops {
+                println!("{}", serde_json::to_string_pretty(op).unwrap());
+            }
+        }
+        return;
+    }
+
+    // Executor construction (enigo + backend resolution) only when needed.
     let executor = PcExecutor::new();
 
     if args[0] == "status" {
@@ -45,19 +59,6 @@ fn main() {
         let (ok, msg) = executor.execute(&op);
         println!("{}", if ok { msg } else { format!("ERROR: {msg}") });
         std::process::exit(if ok { 0 } else { 1 });
-    }
-
-    if args[0] == "--plan" {
-        let text = args.get(1).map(|s| s.as_str()).unwrap_or("");
-        let ops = fast_plan(text);
-        if ops.is_empty() {
-            println!("(no fast-plan match — needs LLM planner)");
-        } else {
-            for op in &ops {
-                println!("{}", serde_json::to_string_pretty(op).unwrap());
-            }
-        }
-        return;
     }
 
     // Default: natural-language command.

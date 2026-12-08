@@ -1,0 +1,18 @@
+[package]
+name = "jarvis-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JARVIS MCP server (Rust/rmcp) - exposes plan+execute tools over stdio"
+
+[[bin]]
+name = "jarvis-mcp"
+path = "src/main.rs"
+
+[dependencies]
+jarvis-core = { path = "../jarvis-core" }
+rmcp = { version = "0.8", features = ["transport-io"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { workspace = true }

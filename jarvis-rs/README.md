@@ -12,7 +12,7 @@ Rust binary covers everything; ops are designed to be interchangeable.
 | 2 | Fast-plan regex layer (`core/planner.py::_fast_plan`) | ✅ ~80% of deterministic single-step commands |
 | 3 | PC executor dispatch (`executors/pc_executor.py`) | ✅ native + agent-desktop + opencli + agent-reach + hex |
 | 4 | `jarvis` CLI: text → plan → execute → result | ✅ working, verified live |
-| 5 | MCP server (`rmcp`) | ⬜ pending |
+| 5 | MCP server (`rmcp`) | ✅ `jarvis-mcp` — jarvis_run/plan/execute/status tools, stdio |
 | 6 | HUD | ✅ already done — see `../rune-hud` |
 | 7 | Audio: STT / TTS / wake-word | ⬜ last & hardest (whisper.cpp / ONNX / sherpa-onnx) |
 
@@ -21,6 +21,8 @@ Rust binary covers everything; ops are designed to be interchangeable.
 - `crates/jarvis-core` — library: `op` (Op model mirroring `IntentResult.data`),
   `plan` (fast-plan), `exec` (PcExecutor + cli/desktop/web/reach/native backends)
 - `crates/jarvis` — `jarvis` binary
+- `crates/jarvis-mcp` — `jarvis-mcp` binary: MCP server over stdio
+  (tools: `jarvis_run`, `jarvis_plan`, `jarvis_execute`, `jarvis_status`)
 
 ## Usage
 
@@ -60,3 +62,24 @@ Op JSON shape = Python `IntentResult.data` plus `safety_level`. `--op` forces
 Rust 1.99.1 via rustup; `cargo` at `~/.cargo/bin`. enigo/windows crates need
 the MSVC linker — run inside a vcvars64 dev prompt (VS BuildTools 2022 +
 Windows SDK 10.0.26100), same as `../rune-hud/build.bat`.
+
+## Measured performance (release build, Windows)
+
+- `--plan` latency: **~40–55 ms** cold process (regex layer, no executor init)
+- MCP server mode: planner stays resident → planning is effectively instant
+- Python equivalent (`Planner()` import + plan): **~1.8 s** cold
+- `exec "what time is it"`: ~690 ms, dominated by the PowerShell spawn for
+  the system query — the Rust side itself is microseconds
+
+## Rust-native replacement audit
+
+| Python piece | Rust path | Effort |
+|---|---|---|
+| MCP server | `rmcp` ✅ done | — |
+| HUD | Rune (`../rune-hud`) ✅ done | — |
+| STT (faster-whisper) | `whisper-rs` (whisper.cpp bindings) or hex/sherpa-onnx | medium |
+| TTS (Kokoro) | `ort` (ONNX Runtime) — needs phonemizer; System.Speech already used for break_timer | high |
+| Wake word (openWakeWord) | `ort` — models are already ONNX | medium |
+| Audio capture | `cpal` | low |
+| LLM planner | `reqwest` → OpenAI/Anthropic HTTP | low |
+| Reminders/scheduler | `tokio` | low |

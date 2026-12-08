@@ -391,7 +391,77 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         ("focus assist", "toggle_focus_assist"),
         ("open task manager", "open_task_manager"), ("task manager", "open_task_manager"),
         ("close window please", "close_window"),
+        ("increase volume", "volume_up"), ("louder", "volume_up"), ("volume up loud", "volume_up"),
+        ("decrease volume", "volume_down"), ("quieter", "volume_down"), ("volume down low", "volume_down"),
+        ("mute sounds", "volume_mute"), ("turn off sound", "volume_mute"), ("stop sounds", "volume_mute"),
+        ("unmute", "volume_mute"),
+        ("copy that", "copy"), ("paste that", "paste"), ("save this", "save_file"),
+        ("find", "find_on_page"), ("cut", "cut"), ("cut that", "cut"),
+        ("home", "go_to_top"), ("end", "go_to_bottom"), ("bottom of page", "go_to_bottom"),
+        ("lock screen", "lock_pc"), ("recent documents", "open_recent"),
+        ("current user", "get_current_user"), ("who is logged in", "get_current_user"),
+        ("ip address", "get_ip_address"), ("screen resolution", "get_screen_resolution"),
+        ("check battery", "get_battery_status"), ("battery level", "get_battery_status"),
+        ("how is my battery", "get_battery_status"), ("how's my battery", "get_battery_status"),
+        ("current time", "get_current_time"), ("the time", "get_current_time"),
+        ("how is the pc", "get_system_health"), ("cpu usage", "get_system_health"),
+        ("how's the pc", "get_system_health"), ("pc health", "get_system_health"),
     ];
+
+    // Reflexes that carry extra op data (apps, hotkey keys, settings pages).
+    let reflex_ex: &[(&str, &str, &[(&str, &str)])] = &[
+        ("display settings", "launch_app", &[("app", "ms-settings:display")]),
+        ("wifi settings", "launch_app", &[("app", "ms-settings:network-wifi")]),
+        ("bluetooth settings", "launch_app", &[("app", "ms-settings:bluetooth")]),
+        ("system info", "open_settings", &[("page", "about")]),
+        ("control panel", "open_settings", &[]),
+        ("device manager", "launch_app", &[("app", "devmgmt.msc")]),
+        ("registry editor", "launch_app", &[("app", "regedit")]),
+        ("disk cleanup", "launch_app", &[("app", "cleanmgr")]),
+        ("resource monitor", "launch_app", &[("app", "resmon")]),
+        ("system properties", "launch_app", &[("app", "control"), ("args", "sysdm.cpl")]),
+        ("clipboard history", "hotkey", &[("keys", "win,v")]),
+        ("show clipboard", "hotkey", &[("keys", "win,v")]),
+        ("take a break", "break_timer", &[]),
+        ("blue light", "toggle_night_light", &[]),
+        ("focus mode", "toggle_focus_assist", &[]),
+        ("do not disturb", "toggle_focus_assist", &[]),
+        ("magnifier", "launch_app", &[("app", "magnify")]),
+        ("narrator", "launch_app", &[("app", "narrator")]),
+        ("onscreen keyboard", "launch_app", &[("app", "osk")]),
+        ("snipping tool", "launch_app", &[("app", "snippingtool")]),
+        ("snipping", "launch_app", &[("app", "snippingtool")]),
+        ("sound mixer", "launch_app", &[("app", "sndvol")]),
+        ("volume mixer", "launch_app", &[("app", "sndvol")]),
+        ("projector", "launch_app", &[("app", "Windows mobility center")]),
+        ("second screen", "launch_app", &[("app", "Windows mobility center")]),
+        ("connect display", "launch_app", &[("app", "ms-settings:connectabledevices:devicediscovery")]),
+        ("underline", "text_underline", &[]),
+        ("strikethrough", "text_strikethrough", &[]),
+        ("highlight", "text_highlight", &[]),
+        ("indent", "indent", &[]),
+        ("outdent", "outdent", &[]),
+        ("bullet list", "insert_bullet_list", &[]),
+        ("numbered list", "insert_numbered_list", &[]),
+        ("enter", "press", &[("key", "enter")]),
+        ("escape", "press", &[("key", "escape")]),
+        ("tab", "press", &[("key", "tab")]),
+    ];
+    for (phrase, operation, extras) in reflex_ex {
+        if t == *phrase {
+            let mut d = OpData::new();
+            d.insert("operation".into(), (*operation).into());
+            for (k, v) in *extras {
+                if *k == "keys" {
+                    d.insert("keys".into(), serde_json::json!(v.split(',').collect::<Vec<_>>()));
+                } else {
+                    d.insert((*k).into(), (*v).into());
+                }
+            }
+            return vec![op(operation, "", d, 0.97, raw)];
+        }
+    }
+
     // speed-dial URLs
     let speed_dial: &[(&str, &str)] = &[
         ("open youtube", "https://youtube.com"), ("open google", "https://google.com"),
