@@ -58,24 +58,32 @@ fn soft(c: Color) -> Color {
 struct Hud {
     accent: Live<Color>,
     accent_soft: Live<Color>,
+    accent_sub: Live<Color>,
     title: LiveText,
     subtitle: LiveText,
     spin: Live<f32>,
+    spin_rev: Live<f32>,
     scale: Live<f32>,
 }
 
 fn init() -> State {
     let (accent, _, _, _) = state_color("idle");
-    State {
-        hud: Hud {
-            accent: Live::new(accent),
-            accent_soft: Live::new(soft(accent)),
-            title: LiveText::new("JARVIS"),
-            subtitle: LiveText::new("SYSTEM IDLE"),
-            spin: Live::new(0.0),
-            scale: Live::new(1.0),
-        },
+    let hud = Hud {
+        accent: Live::new(accent),
+        accent_soft: Live::new(soft(accent)),
+        accent_sub: Live::new(Color { a: 0.8, ..accent }),
+        title: LiveText::new("JARVIS"),
+        subtitle: LiveText::new("SYSTEM IDLE"),
+        spin: Live::new(0.0),
+        spin_rev: Live::new(0.0),
+        scale: Live::new(1.0),
+    };
+    // Optional preview state for --snap / screenshots: JARVIS_HUD_STATE=thinking
+    if let Ok(spec) = std::env::var("JARVIS_HUD_STATE") {
+        let (state, msg) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
+        apply_state(&hud, state, msg, true);
     }
+    State { hud }
 }
 
 struct State {
@@ -88,6 +96,7 @@ fn apply_state(hud: &Hud, state: &str, message: &str, fullscreen: bool) {
     let (accent, _, title, fallback) = state_color(state);
     hud.accent.set(accent);
     hud.accent_soft.set(soft(accent));
+    hud.accent_sub.set(Color { a: 0.8, ..accent });
     hud.title.set(title);
     hud.subtitle.set(if message.is_empty() { fallback } else { message });
     hud.scale.set(if fullscreen { 1.0 } else { 0.38 });
@@ -129,6 +138,7 @@ fn spinner(hud: Hud) {
                 a -= std::f32::consts::TAU;
             }
             hud.spin.set(a);
+            hud.spin_rev.set(std::f32::consts::TAU - a);
             std::thread::sleep(Duration::from_millis(16));
         }
     });
@@ -156,15 +166,22 @@ fn watch_parent() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
         unsafe {
-            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, GetLastError, ERROR_INVALID_PARAMETER,
+            };
             use windows_sys::Win32::System::Threading::{
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
-                std::process::exit(0);
+                // Only exit when the pid is truly gone; access-denied or a
+                // stale/reused pid must not kill the HUD.
+                if GetLastError() == ERROR_INVALID_PARAMETER {
+                    std::process::exit(0);
+                }
+            } else {
+                CloseHandle(h);
             }
-            CloseHandle(h);
         }
     });
 }
@@ -176,6 +193,7 @@ fn watch_parent() {}
 
 const ORB: f32 = 190.0;
 const RING: f32 = 280.0;
+const RING2: f32 = 340.0;
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let h = &s.hud;
@@ -183,11 +201,23 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     let faint = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.16 };
     let dark = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.55 };
 
+    // Outer counter-rotating dashed ring (Electron HUD's third ring).
+    let ring2 = el()
+        .key("ring2")
+        .size(RING2, RING2)
+        .radius(RING2 / 2.0)
+        .absolute(0.0, 0.0)
+        .border(1.0, rgb(0xffffff))
+        .border_dash(14.0, 22.0)
+        .live_border(&h.accent)
+        .live_rotation(&h.spin_rev);
+
     // Dashed ring, rotating via the spin Live.
     let ring = el()
         .key("ring")
         .size(RING, RING)
         .radius(RING / 2.0)
+        .absolute((RING2 - RING) / 2.0, (RING2 - RING) / 2.0)
         .border(2.0, rgb(0xffffff))
         .border_dash(30.0, 18.0)
         .live_border(&h.accent)
@@ -198,7 +228,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .key("orb")
         .size(ORB, ORB)
         .radius(ORB / 2.0)
-        .absolute((RING - ORB) / 2.0, (RING - ORB) / 2.0)
+        .absolute((RING2 - ORB) / 2.0, (RING2 - ORB) / 2.0)
         .fill(glass)
         .border(1.0, faint)
         .shadow(0.0, 26.0, dark)
@@ -212,7 +242,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         );
 
     let hud_core = el()
-        .size(RING, RING + 120.0)
+        .size(RING2, RING2 + 120.0)
+        .child(ring2)
         .child(ring)
         .child(orb)
         .child(
@@ -223,7 +254,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
                 .align(Align::Center)
                 .live_text(&h.title)
-                .absolute(0.0, RING + 14.0),
+                .shadow(0.0, 9.0, rgb(0xffffff))
+                .live_shadow(&h.accent)
+                .absolute((RING2 - RING) / 2.0, RING2 + 14.0),
         )
         .child(
             text("SYSTEM IDLE")
@@ -233,7 +266,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .color(faint)
                 .align(Align::Center)
                 .live_text(&h.subtitle)
-                .absolute(0.0, RING + 62.0),
+                .live_text_color(&h.accent_sub)
+                .absolute((RING2 - RING) / 2.0, RING2 + 62.0),
         );
 
     // Center the whole assembly; mini mode shrinks via the scale Live.
@@ -248,7 +282,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 fn spec() -> AppSpec<State> {
     AppSpec {
         setup: Some(setup),
-        ..AppSpec::new("JARVIS HUD", (RING, RING + 120.0), init, view)
+        ..AppSpec::new("JARVIS HUD", (RING2, RING2 + 120.0), init, view)
     }
 }
 
