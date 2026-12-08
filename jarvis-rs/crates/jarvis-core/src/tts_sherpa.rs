@@ -150,6 +150,9 @@ fn gen_to_wav(tts: &OfflineTts, gen: &GenerationConfig, text: &str) -> Result<Ve
     if !audio.save(path.to_string_lossy().as_ref()) {
         return Err("wav save failed".into());
     }
+    if let Ok(dump) = std::env::var("JARVIS_TTS_DUMP") {
+        let _ = std::fs::copy(&path, dump);
+    }
     let bytes = std::fs::read(&path).map_err(|e| format!("wav read: {e}"))?;
     let _ = std::fs::remove_file(&path);
     Ok(bytes)

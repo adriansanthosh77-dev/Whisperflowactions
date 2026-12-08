@@ -13,4 +13,5 @@ enigo = "0.2"
 ureq = { version = "2", features = ["json"] }
 msedge-tts = "0.4"
 sherpa-onnx = "2.0.3"
+rodio = "0.20"
 rustls = { version = "0.23", features = ["ring"] }

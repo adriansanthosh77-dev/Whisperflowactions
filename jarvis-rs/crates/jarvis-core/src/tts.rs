@@ -16,7 +16,23 @@ fn voice_name() -> String {
     env::var("TTS_VOICE").unwrap_or_else(|_| "en-GB-RyanNeural".into())
 }
 
+/// Play WAV bytes through the default output device via rodio (WASAPI).
+fn play_wav_rodio(bytes: &[u8]) -> Result<(), String> {
+    use std::io::Cursor;
+    let (stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
+    let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
+    let decoder = rodio::Decoder::new(Cursor::new(bytes.to_vec())).map_err(|e| e.to_string())?;
+    sink.append(decoder);
+    sink.sleep_until_end();
+    drop(sink);
+    drop(stream);
+    Ok(())
+}
+
 pub(crate) fn play_wav(bytes: &[u8]) -> Result<(), String> {
+    if play_wav_rodio(bytes).is_ok() {
+        return Ok(());
+    }
     let path = env::temp_dir().join(format!("jarvis_tts_{}.wav", std::process::id()));
     std::fs::File::create(&path)
         .and_then(|mut f| f.write_all(bytes))
