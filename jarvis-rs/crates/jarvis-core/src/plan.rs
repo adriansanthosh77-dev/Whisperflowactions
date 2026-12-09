@@ -565,6 +565,13 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     }
 
     // ── generic fallbacks ──
+    // bare app name: "notepad", "chrome", "task manager"
+    if COMMON_APPS.contains(&t.as_str()) || app_target(&t) != t {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "launch_app".into());
+        d.insert("app".into(), app_target(&t).into());
+        return vec![op("launch_app", &t, d, 0.94, raw)];
+    }
     // open/launch <app>
     if let Some(c) = caps(&re(r"(?i)^(?:open|launch|start|run)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|program))?$"), &t) {
         if c.len() >= 2 {
