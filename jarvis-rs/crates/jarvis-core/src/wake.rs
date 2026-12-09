@@ -433,9 +433,11 @@ pub fn run() -> Result<(), String> {
     let dump_path = std::env::var("JARVIS_WAKE_DUMP").ok();
     let mut dump_buf: Vec<f32> = Vec::new();
     let mut dump_done = dump_path.is_none();
-    // Warm the TTS model and pre-render the "Yes?" ack in the background.
+    // Warm the TTS model, pre-render the "Yes?" ack, and load the intent
+    // embedder — all in the background so first commands are instant.
     std::thread::spawn(crate::tts_sherpa::warm);
     crate::tts::prime_ack();
+    crate::intent::warmup();
 
     loop {
         let chunk = match rx.recv_timeout(Duration::from_millis(500)) {

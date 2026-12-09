@@ -29,6 +29,9 @@ struct Engine {
     /// vecs[i] belongs to intents[owners[i]].
     owners: Vec<usize>,
     intents: Vec<Intent>,
+    /// Prompt prefix the model expects on queries (BGE/E5 are asymmetric
+    /// retrieval models — queries and passages embed differently).
+    query_prefix: &'static str,
 }
 
 static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
@@ -65,8 +68,34 @@ fn engine() -> Option<&'static Engine> {
             if texts.is_empty() {
                 return None;
             }
+            // Embedding model: all-MiniLM-L6-v2 by default — empirically the
+            // best fit for short imperative voice commands (BGE-small-en
+            // produced spurious matches on the 701-phrase corpus).
+            // JARVIS_EMBED_MODEL=minilm|bge|e5 overrides.
+            let (model, query_prefix, passage_prefix) =
+                match std::env::var("JARVIS_EMBED_MODEL")
+                    .unwrap_or_else(|_| "minilm".into())
+                    .to_lowercase()
+                    .as_str()
+                {
+                    "bge" | "bgesmall" | "bge-small" => (
+                        EmbeddingModel::BGESmallENV15,
+                        "Represent this sentence for searching relevant passages: ",
+                        "",
+                    ),
+                    "e5" | "multilingual" | "multilinguale5small" => (
+                        EmbeddingModel::MultilingualE5Small,
+                        "query: ",
+                        "passage: ",
+                    ),
+                    _ => (EmbeddingModel::AllMiniLML6V2, "", ""),
+                };
+            let texts: Vec<String> = texts
+                .iter()
+                .map(|t| format!("{passage_prefix}{t}"))
+                .collect();
             let mut embedder = TextEmbedding::try_new(
-                TextInitOptions::new(EmbeddingModel::AllMiniLML6V2)
+                TextInitOptions::new(model)
                     .with_cache_dir(cache_dir())
                     .with_intra_threads(4)
                     .with_show_download_progress(false),
@@ -78,7 +107,13 @@ fn engine() -> Option<&'static Engine> {
                 .map_err(|e| eprintln!("[intent] exemplar embed failed: {e}"))
                 .ok()?;
             let vecs: Vec<Vec<f32>> = raw.iter().map(|v| normalize(v)).collect();
-            Some(Engine { embedder: std::sync::Mutex::new(embedder), vecs, owners, intents })
+            Some(Engine {
+                embedder: std::sync::Mutex::new(embedder),
+                vecs,
+                owners,
+                intents,
+                query_prefix,
+            })
         })
         .as_ref()
 }
@@ -95,6 +130,14 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+/// Pre-load the embedder + exemplar vectors in the background so the first
+/// real command doesn't pay model-init cost. Call once at startup.
+pub fn warmup() {
+    std::thread::spawn(|| {
+        let _ = engine();
+    });
+}
+
 /// Best (intent_id, score) for a transcript. Returns None when the engine
 /// is unavailable, disabled, or below threshold.
 pub fn match_intent(raw: &str) -> Option<(String, f64)> {
@@ -106,11 +149,12 @@ pub fn match_intent(raw: &str) -> Option<(String, f64)> {
     if t.is_empty() {
         return None;
     }
+    let qtext = format!("{}{}", eng.query_prefix, t);
     let q = eng
         .embedder
         .lock()
         .ok()?
-        .embed([t.as_str()], None)
+        .embed([qtext.as_str()], None)
         .ok()?
         .into_iter()
         .next()?;

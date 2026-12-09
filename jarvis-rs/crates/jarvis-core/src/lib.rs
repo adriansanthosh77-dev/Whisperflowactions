@@ -22,7 +22,12 @@ pub fn plan(text: &str) -> Vec<Op> {
     if let Some(op) = intent::plan_intent(text) {
         return vec![op];
     }
-    let llm_ops = llm::plan_ollama(text);
+    // JARVIS_NO_LLM=1 skips the Ollama tier (fast corpus regression runs).
+    let llm_ops = if std::env::var("JARVIS_NO_LLM").is_ok() {
+        Vec::new()
+    } else {
+        llm::plan_ollama(text)
+    };
     if !llm_ops.is_empty() {
         return llm_ops;
     }
