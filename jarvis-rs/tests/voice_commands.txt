@@ -372,9 +372,9 @@ scroll down the page	scroll_down
 scroll up the page	scroll_up
 scroll to top	go_to_top
 scroll to bottom	go_to_bottom
-read the page	web_read
+read the page	web_extract
 what's on the page	web_read
-read this page	web_read
+read this page	web_extract
 click the first result	web_task
 press enter	press
 press escape	press
@@ -433,3 +433,353 @@ say hello world	*
 help	*
 status	reach_status
 do something random	*
+
+# ── page-scoped web ops (opencli) ──
+click the sign in button on the page	web_click
+click login on this page	web_click
+press the submit button on the page	web_click
+type hello in the search box on the page	web_type
+fill the email field with test@example.com on the form	web_fill
+search for cats on the page	web_task
+scroll down on the page	scroll_down
+scroll up on the page	scroll_up
+press enter on the page	web_keys
+press escape on the page	web_keys
+press tab on the page	web_keys
+read the article	web_extract
+summarize the page	web_extract
+extract the text from this page	web_extract
+run javascript alert(1)	web_eval
+evaluate document.title	web_eval
+what is the browser status	web_status
+list my tabs	web_tab
+show open tabs	web_tab
+new tab with google.com	web_tab
+close tab 3	web_task
+switch to tab abc123	web_tab
+
+# ── teach mode / workflows (unported in Rust → *) ──
+record this	*
+start recording	*
+teach mode	*
+watch me	*
+save as my workflow	*
+that's it	*
+done recording	*
+
+# ── messaging / email (unported executors → *) ──
+draft a message to john saying hi	*
+send a message to mom saying call me	*
+write an email to boss saying done	*
+draft an email to sarah about the meeting	*
+send a whatsapp to dad	*
+
+# ── vision / screen describe (unported → *) ──
+what's on my screen	*
+describe the screen	*
+what do you see	*
+look at my screen	*
+what's on the desktop right now	*
+
+# ── desktop inventory ──
+list running apps	desktop_list_apps
+what apps are open	desktop_list_apps
+show me my windows	desktop_list_apps
+list open applications	desktop_list_apps
+
+# ── window chrome ──
+open a new window	desktop_press
+new window	desktop_press
+new window in chrome	desktop_press
+create a new window	desktop_press
+close the window	close_window
+close this window	close_window
+close chrome window	desktop_press
+close the browser window	close_window
+minimize this window	minimize_window
+maximize this window	maximize_window
+restore this window	maximize_window
+snap this window left	snap_left
+snap this window right	snap_right
+move window to left half	snap_left
+
+# ── dictation / raw typing ──
+dictate hello world	type
+just type hello there	type
+enter this text please	type
+type out a shopping list	type
+say this exactly as written	*
+
+# ── weather / news / info questions → web search ──
+what's the weather	web_task
+what is the weather today	web_task
+weather in paris	web_task
+weather in new york	web_task
+will it rain today	web_task
+is it going to snow tomorrow	web_task
+do I need a coat today	web_task
+what's the forecast for the weekend	web_task
+how hot is it outside	web_task
+temperature outside	web_task
+will it rain this weekend	web_task
+what's the weather like	web_task
+check the weather	web_task
+what's the news	web_task
+read the news	web_task
+latest headlines	web_task
+what happened today	web_task
+who won the game last night	web_task
+latest scores	web_task
+stock price of apple	web_task
+bitcoin price	web_task
+
+# ── traffic / directions / travel ──
+how's the traffic	web_task
+traffic to work	web_task
+directions to the airport	web_task
+how do I get to the station	web_task
+navigate home	web_task
+best route to downtown	web_task
+find cheap flights to paris	web_task
+book a hotel in london	web_task
+flights to tokyo	web_task
+
+# ── shopping / food / delivery ──
+order a pizza	web_task
+order food	web_task
+order takeout	web_task
+buy milk on amazon	web_task
+add eggs to my cart	web_task
+track my order	web_task
+where is my package	web_task
+find a gift for mom	web_task
+best laptops under 1000	web_task
+
+# ── music / media ──
+play some jazz	*
+play music	*
+shuffle my music	*
+play the beatles	*
+play lofi beats	*
+what song is this	*
+who sings this song	*
+add this song to my playlist	*
+play my workout playlist	*
+next track	media_next
+previous song	media_previous
+pause the music	media_play_pause
+resume music	media_play_pause
+turn the music down	volume_down
+turn the music up	volume_up
+
+# ── timers / alarms / calendar / calls / smart home (unsupported → *) ──
+set a timer for 5 minutes	*
+set a timer	*
+alarm for 7am	*
+set an alarm for 6	*
+wake me up at 6	*
+snooze	*
+stopwatch	*
+start the stopwatch	*
+what time is it in london	*
+what's the time in tokyo	*
+is it the weekend	*
+call mom	*
+phone john	*
+call 911	*
+send a text to sarah	*
+text dad that i'll be late	*
+check my email	*
+read my emails	*
+unread emails	*
+what's on my calendar	*
+schedule a meeting	*
+add an event for friday	*
+when is my next meeting	*
+set the thermostat to 72	*
+turn on the lights	*
+turn off the bedroom light	*
+dim the lights	*
+lock the front door	*
+
+# ── conversions / definitions / trivia → chat or web ──
+how many ounces in a cup	*
+what's 15% of 80	*
+how much is 100 dollars in euros	*
+convert 5 miles to kilometers	*
+how do you say hello in spanish	*
+translate hello to french	*
+what does serendipity mean	*
+define blockchain	*
+who is the president	*
+what's the capital of france	*
+how tall is mount everest	*
+when is christmas	*
+what day is christmas	*
+how many days until new year	*
+who won the world cup	*
+what's the meaning of life	*
+
+# ── recommendations / creative ──
+recommend a movie	web_task
+suggest a restaurant near me	web_task
+what should I watch tonight	web_task
+give me a book recommendation	web_task
+recommend a song	web_task
+tell me a joke	chat_reflex
+make up a story	chat
+tell me something interesting	chat
+
+# ── reminders extended ──
+remind me in 10 minutes to check the oven	reminder
+remind me in 2 hours to leave	reminder
+remind me in 30 seconds to breathe	reminder
+remind me in 1 hour to take out the trash	reminder
+set a reminder for tomorrow	*
+remind me every day at 9	*
+
+# ── multi-step / compound commands (LLM tier) ──
+open notepad and type hello world	launch_app|type
+open chrome and go to gmail	open_url|launch_app
+search youtube for lofi and play the first video	web_task
+turn up the volume and play music	volume_up|media_play_pause
+set a reminder and play some music	*
+close all windows	*
+open 3 tabs	new_tab
+what's the weather and should I bring a jacket	*
+find my resume and email it to john	find_file
+open downloads and sort the files	*
+open spotify and play some jazz	launch_app|web_task
+copy this and paste it into notepad	copy|paste
+screenshot this and save it to desktop	screenshot
+take a screenshot and describe it	screenshot
+open the calculator and multiply 12 by 8	launch_app
+write a to-do list in notepad	*
+
+# ── clipboard / misc extended ──
+what's on my clipboard	*
+copy that	copy
+copy everything	select_all|copy
+paste it here	paste
+clear the clipboard	*
+
+# ── file ops extended ──
+create a new folder	*
+new folder	*
+make a folder called projects	*
+list files in downloads	*
+show my pictures folder	open_pictures
+open my documents folder	open_documents
+show downloads folder	open_downloads
+what's in my downloads	*
+show desktop folder	open_desktop
+open recent files	open_recent
+open pictures	open_pictures
+open videos	open_videos
+open music folder	open_music
+
+# ── browser extended ──
+close all tabs	web_task
+close every tab	web_task
+duplicate this tab	duplicate_tab
+mute this tab	*
+pin this tab	*
+bookmark this page	show_bookmarks
+save this page	*
+print this page	*
+share this page	*
+open link in new tab	web_task
+view page source	*
+hard refresh the page	hard_reload
+force reload	hard_reload
+stop loading	press
+
+# ── text editing extended ──
+increase font size	*
+decrease font size	*
+change the font	*
+word count	*
+find and replace	*
+copy formatting	*
+paste as plain text	paste
+strike through this	text_strikethrough
+highlight this text	text_highlight
+subscript	*
+superscript	*
+align left	*
+align center	*
+add a comment	*
+spell check	*
+
+# ── system / power / hardware ──
+restart the computer	*
+shutdown the pc	*
+restart explorer	*
+open startup folder	*
+check disk space	get_system_health
+cpu temperature	get_system_health
+gpu usage	get_system_health
+wifi status	*
+is my battery charging	get_battery_status
+bluetooth status	*
+airplane mode	*
+dark mode	toggle_night_light
+focus mode	toggle_focus_assist
+night light	toggle_night_light
+quiet hours	toggle_focus_assist
+break time	break_timer
+start a break	break_timer
+take a break	break_timer
+lock my computer	lock_pc
+sleep the computer	*
+hibernate	*
+sign out	*
+switch user	*
+change wallpaper	*
+open control panel	open_settings
+
+# ── app launching extended ──
+launch spotify	launch_app
+start discord	launch_app
+fire up vscode	launch_app
+boot up notepad	launch_app
+pull up excel	launch_app
+firefox please	launch_app
+open visual studio code	launch_app
+launch windows terminal	launch_app
+open command prompt	launch_app
+start powershell	launch_app
+open the microsoft store	*
+open camera	*
+open photos app	open_pictures
+open sound settings	launch_app
+open device manager	*
+open registry editor	*
+
+# ── time / date extended ──
+what time is it	get_current_time
+what's the time	get_current_time
+tell me the time	get_current_time
+current time	get_current_time
+what day is it	get_current_date
+what's today's date	get_current_date
+tell me the date	get_current_date
+what year is it	get_current_date
+how long until midnight	*
+
+# ── system info extended ──
+computer status	get_system_health
+desktop status	desktop_status
+system status	chat
+how is my pc doing	get_system_health
+check my battery	get_battery_status
+battery percentage	get_battery_status
+who am i logged in as	get_current_user
+my ip address	get_ip_address
+screen resolution	get_screen_resolution
+empty the recycle bin	empty_recycle_bin
+clear the recycle bin	empty_recycle_bin
+open task manager	open_task_manager
+start task manager	open_task_manager
+open settings	open_settings
+open display settings	launch_app

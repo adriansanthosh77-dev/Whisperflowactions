@@ -54,6 +54,7 @@ fn app_target(app: &str) -> String {
     let a = app.trim().to_lowercase();
     let map: &[(&str, &str)] = &[
         ("calculator", "calc.exe"), ("calc", "calc.exe"), ("notepad", "notepad.exe"),
+        ("command prompt", "cmd.exe"), ("cmd prompt", "cmd.exe"),
         ("paint", "mspaint.exe"), ("cmd", "cmd.exe"), ("terminal", "wt.exe"),
         ("windows terminal", "wt.exe"), ("powershell", "powershell.exe"),
         ("chrome", "chrome.exe"), ("edge", "msedge.exe"), ("brave", "brave.exe"),
@@ -253,7 +254,7 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     // formatting verbs, file/folder type phrases) ──
     for (pat, make) in [
         // find [X] on/in (this|the) page → find_on_page
-        (r#"(?i)^(?:find|search\s+for|look\s+for)(?:\s+for)?\s+[\"']?(.+?)[\"']?\s+(?:on|in)\s+(?:this|the)\s+page$"#, 0usize),
+        (r#"(?i)^(?:find|look\s+for)(?:\s+for)?\s+[\"']?(.+?)[\"']?\s+(?:on|in)\s+(?:this|the)\s+page$"#, 0usize),
         (r"(?i)^(?:find|search|look\s+for)(?:\s+for)?\s+(?:(?:on|in)\s+)?(?:(?:this|the)\s+)?page$", 1usize),
         (r"(?i)^search\s+(?:this|the)\s+page$", 1usize),
         // scroll variants → native scroll/go_to ops
@@ -278,6 +279,45 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         // "open/find X file|folder|document" → open_file or find_file
         (r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(.+?)\s+(?:file|folder|document|dir|directory)$", 12usize),
         (r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(?:file|folder|document|dir|directory)\s+(.+)$", 13usize),
+        // page-scoped keys must beat the generic web_click "press the X" rule
+        (r"(?i)^press\s+(enter|escape|esc|tab|backspace|delete|up|down|left|right|space|home|end|pageup|pagedown|f\d{1,2})\s+on\s+(?:the|this|my|that)\s+page$", 14usize),
+        // in-page reads/extracts
+        (r"(?i)^read\s+(?:the\s+|this\s+)?(?:article|post|page|content|story|blog(?:\s+post)?)(?:\s+(?:on|from)\s+(?:the\s+|this\s+)?(?:page|site|web|internet))?$", 15usize),
+        (r"(?i)^extract\s+(?:the\s+)?(?:text|content|article)\s+from\s+(?:this|the)\s+page$", 16usize),
+        // in-page search box
+        (r"(?i)^search\s+(?:this|the)\s+page\s+for\s+(.+)$", 17usize),
+        (r"(?i)^search\s+for\s+(.+?)\s+on\s+(?:this|the)\s+page$", 18usize),
+        // run/evaluate javascript
+        (r"(?i)^(?:(?:run|execute|eval)\s+)?(?:javascript|js|script)\s+(.+)$", 19usize),
+        // browser/page status
+        (r"(?i)^(?:what'?s|what is|show|check|get)\s+(?:the\s+)?(?:browser|page|web(?:site)?)\s+status$|^(?:browser|page)\s+status$", 20usize),
+        // list/show tabs (must beat the "open tab" reflexes and intent tier)
+        (r"(?i)^(?:list|show|what are|display|see)\s+(?:me\s+)?(?:(?:the|my|open|all|current)\s+)*tabs$", 21usize),
+        // "new tab with X" / "open new tab to X" → opencli new+url
+        (r"(?i)^(?:new\s+tab\s+(?:with|to|for|opening)|open\s+(?:a\s+|new\s+)?new\s+tab\s+(?:with|to|for|opening))\s*(.+)$", 22usize),
+        // "switch/go to tab <id>" non-numeric → opencli select
+        (r"(?i)^(?:switch|go)\s+to\s+tab\s+([a-z0-9][a-z0-9\-]*)$", 23usize),
+        // close tab variants that have no native hotkey equivalent
+        (r"(?i)^close\s+(?:all|every)\s+tabs?$", 24usize),
+        (r"(?i)^close\s+tab\s+(\d+)$", 25usize),
+        // "open 3 tabs" → N native new_tab ops
+        (r"(?i)^open\s+(\d+)\s+(?:new\s+)?tabs?$", 26usize),
+        // window chrome: new window / restore / snap halves
+        (r"(?i)^(?:open|create|new)\s+(?:(?:a|new|the)\s+)*window(?:\s+in\s+(.+))?$", 27usize),
+        (r"(?i)^restore\s+(?:this\s+|the\s+)?window$", 28usize),
+        (r"(?i)^(?:snap|move)\s+(?:this\s+|the\s+)?window\s+(?:to\s+)?(left|right)(?:\s+(?:half|side))?$", 29usize),
+        // running-app inventory
+        (r"(?i)^(?:list|show|what)\s+(?:are\s+)?(?:(?:the|my|open|running|all)\s+)*(?:apps|applications|windows|programs)$|^what apps are open$|^show me my windows$", 30usize),
+        // "dictate X" → raw type (dictate-in-app handled above)
+        (r"(?i)^dictate\s+(.+)$", 31usize),
+        // hardware/system queries → get_system_health
+        (r"(?i)^check\s+(?:my\s+)?(?:disk\s+space|cpu|gpu|memory|ram|storage|system\s+health)$|^(?:cpu|gpu|disk)\s+(?:usage|temperature|temp|stats)$", 32usize),
+        // direct formatting verbs
+        (r"(?i)^(highlight|strike\s*through|strikethrough)\s+(?:this|the|it|that|selected\s+text)\s*(?:text|selection)?$", 33usize),
+        // stop page loading → escape
+        (r"(?i)^stop\s+loading$", 34usize),
+        // open current link in a new tab
+        (r"(?i)^open\s+(?:this\s+|the\s+|current\s+)?link\s+in\s+(?:a\s+)?new\s+tab$", 35usize),
     ] {
         if let Some(c) = caps(&re(pat), &t) {
             let mut d = OpData::new();
@@ -369,15 +409,21 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
                     let verb = t.split_whitespace().next().unwrap_or("").to_lowercase();
                     // "open downloads folder" → the dedicated folder op, not a
                     // file search that can't resolve "downloads".
-                    let folder_op = match target.to_lowercase().as_str() {
-                        "desktop" => Some("open_desktop"),
-                        "downloads" | "download" => Some("open_downloads"),
-                        "documents" | "document" | "docs" => Some("open_documents"),
-                        "pictures" | "photos" | "pictures folder" => Some("open_pictures"),
-                        "videos" => Some("open_videos"),
-                        "music" => Some("open_music"),
-                        "recent" | "recent files" => Some("open_recent"),
-                        _ => None,
+                    let folder_op = {
+                        let mut key = target.to_lowercase();
+                        for pre in ["my ", "the "] {
+                            if let Some(rest) = key.strip_prefix(pre) { key = rest.to_string(); }
+                        }
+                        match key.as_str() {
+                            "desktop" => Some("open_desktop"),
+                            "downloads" | "download" => Some("open_downloads"),
+                            "documents" | "document" | "docs" => Some("open_documents"),
+                            "pictures" | "photos" | "pictures folder" | "photo" => Some("open_pictures"),
+                            "videos" => Some("open_videos"),
+                            "music" => Some("open_music"),
+                            "recent" | "recent files" => Some("open_recent"),
+                            _ => None,
+                        }
                     };
                     if matches!(verb.as_str(), "open" | "launch" | "show") {
                         if let Some(fop) = folder_op {
@@ -399,12 +445,184 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
                     d.insert("query".into(), target.clone().into());
                     return vec![op("find_file", &target, d, 0.92, raw)];
                 }
+                14 => {
+                    let key = match c[1].to_lowercase().as_str() {
+                        "esc" => "escape".to_string(),
+                        k => k.to_string(),
+                    };
+                    d.insert("operation".into(), "web_keys".into());
+                    d.insert("key".into(), key.into());
+                    return vec![op("web_keys", "", d, 0.95, raw)];
+                }
+                15 | 16 => {
+                    d.insert("operation".into(), "web_extract".into());
+                    return vec![op("web_extract", "", d, 0.95, raw)];
+                }
+                17 | 18 => {
+                    let q = c[1].trim().to_string();
+                    return vec![web_task(raw,
+                        format!("type {q} into the search box then press enter"), OpData::new())];
+                }
+                19 => {
+                    d.insert("operation".into(), "web_eval".into());
+                    d.insert("js".into(), c[1].clone().into());
+                    d.insert("safety_level".into(), "confirm".into());
+                    return vec![op("web_eval", "", d, 0.90, raw)];
+                }
+                20 => {
+                    d.insert("operation".into(), "web_status".into());
+                    return vec![op("web_status", "", d, 0.95, raw)];
+                }
+                21 => {
+                    d.insert("operation".into(), "web_tab".into());
+                    d.insert("tab_action".into(), "list".into());
+                    return vec![op("web_tab", "", d, 0.95, raw)];
+                }
+                22 => {
+                    d.insert("operation".into(), "web_tab".into());
+                    d.insert("tab_action".into(), "new".into());
+                    d.insert("url".into(), c[1].clone().into());
+                    return vec![op("web_tab", "", d, 0.93, raw)];
+                }
+                23 => {
+                    let id = c[1].clone();
+                    let action = if id.chars().all(|ch| ch.is_ascii_digit()) { "switch" } else { "select" };
+                    d.insert("operation".into(), "web_tab".into());
+                    d.insert("tab_action".into(), action.into());
+                    d.insert("tab_id".into(), id.into());
+                    return vec![op("web_tab", "", d, 0.93, raw)];
+                }
+                24 => {
+                    return vec![web_task(raw, "close all open tabs".into(), OpData::new())];
+                }
+                25 => {
+                    let n = c[1].clone();
+                    return vec![web_task(raw, format!("close tab {n}"), OpData::new())];
+                }
+                26 => {
+                    let n: usize = c[1].parse().unwrap_or(1).clamp(1, 10);
+                    let mut d = OpData::new();
+                    d.insert("operation".into(), "new_tab".into());
+                    return vec![op("new_tab", "", d, 0.95, raw); n];
+                }
+                27 => {
+                    let mut d = OpData::new();
+                    d.insert("operation".into(), "desktop_press".into());
+                    d.insert("key".into(), "ctrl+n".into());
+                    if let Some(app) = c.get(1).filter(|s| !s.is_empty()) {
+                        d.insert("app".into(), app.clone().into());
+                    }
+                    return vec![op("desktop_press", "", d, 0.93, raw)];
+                }
+                28 => {
+                    d.insert("operation".into(), "maximize_window".into());
+                    return vec![op("maximize_window", "", d, 0.93, raw)];
+                }
+                29 => {
+                    let opname = if c[1].eq_ignore_ascii_case("left") { "snap_left" } else { "snap_right" };
+                    d.insert("operation".into(), opname.into());
+                    return vec![op(opname, "", d, 0.95, raw)];
+                }
+                30 => {
+                    d.insert("operation".into(), "desktop_list_apps".into());
+                    return vec![op("desktop_list_apps", "", d, 0.95, raw)];
+                }
+                31 => {
+                    let text = c[1].trim().to_string();
+                    d.insert("operation".into(), "type".into());
+                    d.insert("text".into(), text.clone().into());
+                    return vec![op("type", &text, d, 0.90, raw)];
+                }
+                32 => {
+                    d.insert("operation".into(), "get_system_health".into());
+                    return vec![op("get_system_health", "", d, 0.92, raw)];
+                }
+                33 => {
+                    let word = c[1].to_lowercase();
+                    let opname = if word.starts_with("strike") { "text_strikethrough" } else { "text_highlight" };
+                    d.insert("operation".into(), opname.into());
+                    return vec![op(opname, "", d, 0.95, raw)];
+                }
+                34 => {
+                    d.insert("operation".into(), "press".into());
+                    d.insert("key".into(), "escape".into());
+                    return vec![op("press", "", d, 0.90, raw)];
+                }
+                35 => {
+                    return vec![web_task(raw, "open the current link in a new tab".into(), OpData::new())];
+                }
                 _ => {}
             }
             if make <= 1 {
                 return vec![op("find_on_page", "", d, 0.95, raw)];
             }
         }
+    }
+
+    // ── volume / media / brightness phrasing ──
+    // Parameterized forms the exact-match reflex table can't cover:
+    // "turn it up", "turn the music down", "make it louder", "dim the screen".
+    if let Some(c) = caps(&re(r"(?i)^(?:turn|make|crank|pump|bring|adjust|set)\s+(?:the\s+|it\s+|this\s+|my\s+)?(?:(?:volume|sound|music|audio|speaker)\s+)?(up|down|louder|quieter)$"), &t) {
+        if c.len() >= 2 {
+            let dir = c[1].to_lowercase();
+            let opname = if matches!(dir.as_str(), "up" | "louder") { "volume_up" } else { "volume_down" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), opname.into());
+            return vec![op(opname, "", d, 0.95, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:volume|sound|audio)\s+(up|down|mute|unmute)$"), &t) {
+        if c.len() >= 2 {
+            let v = c[1].to_lowercase();
+            let opname = if v == "up" { "volume_up" } else if v == "down" { "volume_down" } else { "volume_mute" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), opname.into());
+            return vec![op(opname, "", d, 0.95, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:turn|switch|set)\s+(?:the\s+|it\s+|this\s+)?(?:volume|sound|music|audio)\s+(?:off|on|mute|unmute)$"), &t) {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "volume_mute".into());
+        return vec![op("volume_mute", "", d, 0.93, raw)];
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:brightness|screen\s+brightness)\s+(up|down|max|maximize|minimum|minimize)$"), &t) {
+        if c.len() >= 2 {
+            let dir = c[1].to_lowercase();
+            let opname = if matches!(dir.as_str(), "up" | "max" | "maximize") { "brightness_up" } else { "brightness_down" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), opname.into());
+            return vec![op(opname, "", d, 0.95, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:make|turn|set|dim|brighten|lower|raise)\s+(?:the\s+|it\s+|this\s+|my\s+)?(?:screen\s+|display\s+)?(brighter|dimmer|dim|bright|lower|higher)$"), &t) {
+        if c.len() >= 2 {
+            let w = c[1].to_lowercase();
+            let opname = if matches!(w.as_str(), "brighter" | "bright" | "higher") { "brightness_up" } else { "brightness_down" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), opname.into());
+            return vec![op(opname, "", d, 0.93, raw)];
+        }
+    }
+    if caps(&re(r"(?i)^dim\s+(?:the\s+|my\s+)?(?:screen|display|monitor)$"), &t).is_some() {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "brightness_down".into());
+        return vec![op("brightness_down", "", d, 0.93, raw)];
+    }
+    // media transport phrasing
+    if caps(&re(r"(?i)^(?:play|pause|resume|unpause|stop)\s+(?:the\s+|my\s+|this\s+)?(?:music|song|track|media|video|audio|it|that)?$"), &t).is_some() {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "media_play_pause".into());
+        return vec![op("media_play_pause", "", d, 0.93, raw)];
+    }
+    if caps(&re(r"(?i)^(?:skip|next)\s+(?:this\s+|the\s+|my\s+)?(?:song|track|video|one)?$"), &t).is_some() {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "media_next".into());
+        return vec![op("media_next", "", d, 0.93, raw)];
+    }
+    if caps(&re(r"(?i)^(?:previous|prev|back)\s+(?:this\s+|the\s+|my\s+)?(?:song|track|video|one)?$"), &t).is_some() {
+        let mut d = OpData::new();
+        d.insert("operation".into(), "media_previous".into());
+        return vec![op("media_previous", "", d, 0.93, raw)];
     }
 
     // ── web element ops (click/type/fill X on page) ──
@@ -482,8 +700,12 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     if let Some(c) = caps(&re(r"(?i)^close\s+(?:the\s+|this\s+)?(?:window\s+of\s+|app\s+)?(.+?)(?:\s+window)?$"), &t) {
         if c.len() >= 2 {
             let name = c[1].trim();
+            let lname = name.to_lowercase();
             let skip = ["window", "browser", "this", "the", "tab", "current tab", "app"];
-            if !name.is_empty() && !skip.contains(&name.to_lowercase().as_str()) {
+            // "close tab 3" / "close all tabs" / "close all windows" must not
+            // become alt+f4 on a bogus app name — tabs/windows have their own ops.
+            let tab_or_all = lname.contains("tab") || lname.starts_with("all ") || lname.starts_with("every ");
+            if !name.is_empty() && !skip.contains(&lname.as_str()) && !tab_or_all {
                 let mut d = OpData::new();
                 d.insert("operation".into(), "desktop_press".into());
                 d.insert("app".into(), name.into());
@@ -691,11 +913,24 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         // redo phrasing
         ("do that again", "redo"), ("repeat that", "redo"), ("do it again", "redo"),
         ("never mind that", "undo"),
+        // system status / inventory phrasing
+        ("pc status", "get_system_health"), ("computer status", "get_system_health"),
+        ("open recent files", "open_recent"), ("show recent files", "open_recent"),
+        ("recent documents", "open_recent"),
+        ("start task manager", "open_task_manager"), ("launch task manager", "open_task_manager"),
+        ("open control panel", "open_settings"), ("control panel", "open_settings"),
+        ("open photos app", "open_pictures"), ("photos app", "open_pictures"),
+        ("start a break", "break_timer"), ("start break", "break_timer"), ("begin a break", "break_timer"),
     ];
 
     // Reflexes that carry extra op data (apps, hotkey keys, settings pages).
     let reflex_ex: &[(&str, &str, &[(&str, &str)])] = &[
         ("display settings", "launch_app", &[("app", "ms-settings:display")]),
+        ("open display settings", "launch_app", &[("app", "ms-settings:display")]),
+        ("sound settings", "launch_app", &[("app", "ms-settings:sound")]),
+        ("open sound settings", "launch_app", &[("app", "ms-settings:sound")]),
+        ("quiet hours", "toggle_focus_assist", &[]),
+        ("quiet mode", "toggle_focus_assist", &[]),
         ("wifi settings", "launch_app", &[("app", "ms-settings:network-wifi")]),
         ("bluetooth settings", "launch_app", &[("app", "ms-settings:bluetooth")]),
         ("system info", "open_settings", &[("page", "about")]),
@@ -927,6 +1162,42 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             d.insert("operation".into(), "type".into());
             d.insert("text".into(), c[1].clone().into());
             return vec![op("type", "", d, 0.90, raw)];
+        }
+    }
+
+    // ── live-web questions → web_task ──
+    // Questions about weather, traffic, shopping, prices, recommendations etc.
+    // need current web data — route them to a browser search instead of chat.
+    // Runs last so every specific handler above wins first.
+    {
+        const Q_PREFIX: &[&str] = &[
+            "what", "what's", "whats", "how", "how's", "hows", "is", "are", "will", "would",
+            "should", "do", "does", "did", "who", "whom", "whose", "when", "where", "which",
+            "can", "could", "shall", "may", "might", "check", "track", "find", "search",
+            "look up", "look for", "show", "get", "give me", "tell me", "recommend",
+            "suggest", "book", "order", "buy", "add", "put", "update", "read", "navigate",
+        ];
+        const WEB_TOPIC: &[&str] = &[
+            "weather", "rain", "snow", "forecast", "temperature", "traffic", "directions",
+            "route", "navigate", "flight", "flights", "hotel", "airbnb", "uber", "lyft",
+            "order", "takeout", "delivery", "pizza", "buy", "purchase", "cart",
+            "checkout", "amazon", "ebay", "package", "track", "shipment", "recommend",
+            "suggest", "movie", "netflix", "hulu", "disney", "series", "watch",
+            "restaurant", "near me", "score", "match", "game", "stock", "share price",
+            "bitcoin", "crypto", "news", "headline", "jacket", "coat", "umbrella",
+            "get to", "headlines", "gas price", "oil price", "exchange rate", "forex",
+        ];
+        // Unambiguous topic words work without a question prefix
+        // ("weather in paris", "bitcoin price", "navigate home").
+        const BARE_TOPIC: &[&str] = &[
+            "weather", "forecast", "traffic", "directions", "navigate", "bitcoin", "crypto",
+            "temperature", "route to", "stock price", "gas price", "oil price",
+        ];
+        let has_prefix = Q_PREFIX.iter().any(|p| t == *p || t.starts_with(&format!("{p} ")));
+        let has_topic = WEB_TOPIC.iter().any(|w| t.contains(w));
+        let has_bare = BARE_TOPIC.iter().any(|w| t.contains(w));
+        if (has_prefix && has_topic) || has_bare {
+            return vec![web_task(raw, format!("search for {t} on google"), OpData::new())];
         }
     }
 
