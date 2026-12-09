@@ -292,6 +292,22 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "close".into());
         return vec![op("web_tab", "", d, 0.97, raw)];
     }
+    // "close <app>" → focus that app via agent-desktop, then Alt+F4
+    // (mirrors Python's close_app_window reflex).
+    if let Some(c) = caps(&re(r"(?i)^close\s+(?:the\s+|this\s+)?(?:window\s+of\s+|app\s+)?(.+?)(?:\s+window)?$"), &t) {
+        if c.len() >= 2 {
+            let name = c[1].trim();
+            let skip = ["window", "browser", "this", "the", "tab", "current tab", "app"];
+            if !name.is_empty() && !skip.contains(&name.to_lowercase().as_str()) {
+                let mut d = OpData::new();
+                d.insert("operation".into(), "desktop_press".into());
+                d.insert("app".into(), name.into());
+                d.insert("key".into(), "alt+f4".into());
+                d.insert("safety_level".into(), "confirm".into());
+                return vec![op("desktop_press", name, d, 0.9, raw)];
+            }
+        }
+    }
     if let Some(c) = caps(&re(r"(?i)^(?:switch|go)\s+to\s+tab\s+(\d+)$"), &t) {
         let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "switch".into()); d.insert("tab_id".into(), c[1].clone().into());
         return vec![op("web_tab", "", d, 0.97, raw)];

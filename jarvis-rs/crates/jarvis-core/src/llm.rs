@@ -7,25 +7,33 @@ use serde_json::{json, Value};
 use std::env;
 use std::time::Duration;
 
-const PLANNER_PROMPT: &str = r#"You are a JSON action planner for JARVIS. Output a JSON array.
+const PLANNER_PROMPT: &str = r#"You are a JSON action planner for JARVIS, a Windows voice assistant. Output ONLY a JSON array inside a ```json block — no prose.
 
-INTENTS: send_message | summarize | create_task | open_app | browser_action | pc_action | chat | describe_screen | unknown
+INTENTS and how to use them:
+- {"intent":"open_app","app":"<name or url>","data":{}} — launch an application or open a website. app may be a process name ("notepad","chrome","spotify") or a URL/domain ("youtube.com","gmail").
+- {"intent":"browser_action","app":"browser","data":{"action":"search","query":"..."}} — web search. Use action "navigate" + "url" to open a specific site.
+- {"intent":"pc_action","app":"pc","target":"","data":{"operation":"<op>", ...fields}} — any PC control. Ops:
+  window: close_window, minimize_window, maximize_window, switch_window, close_tab, new_tab, reopen_closed_tab, next_tab, prev_tab, reload, browser_back, browser_forward, fullscreen, snap_left, snap_right
+  keys: press (data.key="enter|esc|f5|..."), hotkey (data.keys=["ctrl","s"]), type (data.text="...")
+  media: volume_up, volume_down, mute, media_play_pause, media_next, media_previous
+  system: lock_pc, open_task_manager, empty_recycle_bin, get_current_time, get_battery_status, brightness_up, brightness_down, break_timer, open_settings
+  desktop: desktop_press (data.app="<app>", data.key="alt+f4"), desktop_launch (data.app="<app>")
+  files: open_file (data.path="..."), open_desktop, open_downloads, open_documents, open_pictures
+- {"intent":"chat","data":{"text":"<short spoken answer>"}} — questions, conversation, jokes, and anything no action can execute (e.g. ordering food → explain you can't, offer to search instead).
+- {"intent":"summarize","data":{}} — summarize current page.
+- Break multi-step commands into multiple array elements, in order.
 
-RULES:
-1. Break commands into a JSON array inside a ```json block.
-2. Search? Use {"intent":"browser_action","app":"browser","data":{"action":"search","query":"..."}}
-3. Download? Use {"intent":"browser_action","app":"browser","data":{"action":"auto","goal":"..."}}
+EXAMPLES:
+"close youtube" → [{"intent":"pc_action","app":"pc","target":"","data":{"operation":"desktop_press","app":"youtube","key":"alt+f4","safety_level":"confirm"}}]
+"search youtube for lofi beats" → [{"intent":"browser_action","app":"browser","data":{"action":"search","query":"lofi beats","site":"youtube"}}]
+"dim the screen" → [{"intent":"pc_action","app":"pc","target":"","data":{"operation":"brightness_down","safety_level":"safe"}}]
+"what's the weather" → [{"intent":"browser_action","app":"browser","data":{"action":"search","query":"weather today","safety_level":"safe"}}]
+"tell me a joke" → [{"intent":"chat","data":{"text":"Why did the chicken cross the road?..."}}]
 
-EXAMPLE:
-```json
-[
-  {"intent":"open_app","app":"google","data":{}},
-  {"intent":"browser_action","app":"browser","data":{"action":"search","query":"Vijay"}}
-]
-```"#;
+RULES: prefer pc_action/browser_action/open_app over chat. Never invent ops not listed. Keep data fields snake_case. safety_level: "safe" normally, "confirm" for destructive actions (close app, delete)."#;
 
 fn ollama_base() -> String {
-    env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://localhost:11434".into())
+    env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into())
 }
 
 fn ollama_model() -> String {
@@ -144,18 +152,39 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
                     d.insert("app".into(), app.clone().into());
                 }
             }
+            // URL/domain app names route through the url field → browser.
+            let app_val = d.get("app").and_then(|v| v.as_str()).unwrap_or("");
+            if app_val.contains('.') && !d.contains_key("url") {
+                d.insert("url".into(), app_val.into());
+            }
             d.insert("safety_level".into(), "safe".into());
             Op::new("pc_action", "pc", &target, d)
         }
         "browser_action" => {
-            // Route through web_task with a goal derived from the action.
             let action = data.get("action").and_then(|v| v.as_str()).unwrap_or("auto");
+            // "navigate" with a url → deterministic web_navigate.
+            if action == "navigate" {
+                if let Some(u) = data.get("url").and_then(|v| v.as_str()) {
+                    let mut d = OpData::new();
+                    d.insert("operation".into(), "web_navigate".into());
+                    d.insert("url".into(), u.into());
+                    d.insert("safety_level".into(), "safe".into());
+                    return finalize(Op::new("browser_action", "browser", &target, d), confidence, raw_text);
+                }
+            }
+            // Route through web_task with a goal derived from the action.
             let goal = data
                 .get("goal")
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .unwrap_or_else(|| match action {
-                    "search" => format!("search for {}", data.get("query").and_then(|v| v.as_str()).unwrap_or("")),
+                    "search" => {
+                        let q = data.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        match data.get("site").and_then(|v| v.as_str()) {
+                            Some(site) if !site.is_empty() => format!("search for {q} on {site}"),
+                            _ => format!("search for {q}"),
+                        }
+                    }
                     "click" => format!("click {}", data.get("target").and_then(|v| v.as_str()).unwrap_or("")),
                     other => other.to_string(),
                 });
@@ -184,18 +213,27 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
             Op::new("browser_action", "browser", "current_page", d)
         }
         _ => {
-            // unknown / send_message / create_task / describe_screen — pass
-            // through as a chat_reflex-style note the executor reports on.
+            // Unknown/unsupported intent — answer conversationally using
+            // whatever text the model produced, else a honest fallback.
+            let reply = data
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| data.get("response").and_then(|v| v.as_str()).map(String::from))
+                .unwrap_or_else(|| format!("I understood '{intent}' but can't execute that yet."));
             let mut d = OpData::new();
-            d.insert("operation".into(), "chat_reflex".into());
-            d.insert("mode".into(), "draft".into());
-            d.insert("text".into(), format!("LLM planned '{intent}' — executor support pending").into());
+            d.insert("operation".into(), "chat".into());
+            d.insert("text".into(), reply.into());
             d.insert("safety_level".into(), "safe".into());
             Op::new("pc_action", "pc", "", d)
         }
     };
+    finalize(op, confidence, raw_text)
+}
+
+fn finalize(mut op: Op, confidence: f64, raw: &str) -> Option<Op> {
     op.confidence = confidence;
-    op.raw = raw_text.to_string();
+    op.raw = raw.to_string();
     Some(op)
 }
 
@@ -214,23 +252,23 @@ pub fn plan_ollama(text: &str) -> Vec<Op> {
         "stream": false,
         "format": "json",
         "keep_alive": "10m",
-        "options": {"temperature": 0.0, "num_predict": 128, "num_ctx": 1024, "num_thread": 4},
+        "options": {"temperature": 0.0, "num_predict": 256, "num_ctx": 4096, "num_thread": 4},
     });
     let url = format!("{}/api/chat", ollama_base());
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
     let resp = match agent.post(&url).send_json(payload) {
         Ok(r) => r,
-        Err(_) => return vec![],
+        Err(e) => { eprintln!("[llm] ollama request failed: {e}"); return vec![]; }
     };
     let v: Value = match resp.into_json() {
         Ok(v) => v,
-        Err(_) => return vec![],
+        Err(e) => { eprintln!("[llm] ollama bad json: {e}"); return vec![]; }
     };
     let content = v.pointer("/message/content").and_then(|c| c.as_str()).unwrap_or("");
-    extract_json_array(content)
-        .iter()
-        .filter_map(|s| step_to_op(s, text))
-        .collect()
+    eprintln!("[llm] model={model} raw={}", &content[..content.len().min(200)]);
+    let steps = extract_json_array(content);
+    eprintln!("[llm] {} steps", steps.len());
+    steps.iter().filter_map(|s| step_to_op(s, text)).collect()
 }
 
 // ── smart fallback (no AI needed) ─────────────────────────────────────────

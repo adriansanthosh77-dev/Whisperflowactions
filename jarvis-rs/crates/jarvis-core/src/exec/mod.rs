@@ -248,8 +248,13 @@ impl PcExecutor {
                 json!({"ok": true, "message": format!("Reminder set for {text} in {}s (in-process scheduler pending).", delay as i64)})
             }
             "chat" => {
-                let topic = op.get_str("topic").unwrap_or_default();
-                json!({"ok": true, "message": format!("Chat topic: {topic} (LLM backend pending).")})
+                let text = op.get_str("text").unwrap_or_default();
+                if !text.is_empty() {
+                    json!({"ok": true, "message": text})
+                } else {
+                    let topic = op.get_str("topic").unwrap_or_default();
+                    json!({"ok": true, "message": format!("Chat topic: {topic} (LLM backend pending).")})
+                }
             }
 
             // ── CLI backends: agent-desktop ──
