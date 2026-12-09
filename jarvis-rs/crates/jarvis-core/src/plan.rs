@@ -88,7 +88,7 @@ pub(crate) fn normalize(raw: &str) -> String {
     const FILLERS: &[&str] = &[
         "can you ", "could you ", "would you ", "will you ", "wont you ",
         "please ", "hey ", "okay ", "ok ", "hi ", "hello ",
-        "jarvis ", "javis ", "javes ", "jarviz ", "jervis ", "service ",
+        "jarvis ", "javis ", "javes ", "jilis ", "jarviz ", "jervis ", "service ",
         "i want you to ", "i need you to ", "i'd like you to ",
         "tell me ", "go ahead and ", "just ", "now ",
     ];

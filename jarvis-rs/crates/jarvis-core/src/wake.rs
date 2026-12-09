@@ -72,7 +72,8 @@ fn load() -> Result<Asr, String> {
     let models = models_dir().ok_or("models dir not found")?;
     let kws_dir = find_dir(&models, "kws-zipformer-zh-en")
         .ok_or("KWS model pack (zh-en) not found under models/")?;
-    let asr_dir = find_dir(&models, "parakeet-tdt")
+    let asr_dir = find_dir(&models, "parakeet-unified")
+        .or_else(|| find_dir(&models, "parakeet-tdt"))
         .ok_or("Parakeet ASR pack not found under models/")?;
     let vad_model = models.join("silero_vad.int8.onnx");
     if !vad_model.is_file() {
@@ -356,7 +357,7 @@ pub fn run() -> Result<(), String> {
 fn wake_split(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
     // Strong variants: safe to match anywhere.
-    for v in ["jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jarvis's"] {
+    for v in ["jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jilis", "jarvis's"] {
         if let Some(idx) = find_word(&lower, v) {
             return Some(clean_remainder(&text[idx + v.len()..]));
         }
@@ -383,7 +384,7 @@ fn wake_split(text: &str) -> Option<String> {
 /// i.e. a bare "hey jarvis" with no inline command.
 fn clean_remainder(rest: &str) -> String {
     const WAKE_WORDS: &[&str] = &[
-        "jarvis", "javis", "javes", "jarviz", "jervis", "jarvid", "charis",
+        "jarvis", "javis", "javes", "jilis", "jarviz", "jervis", "jarvid", "charis",
         "service", "travis", "hijab", "hey", "okay", "ok", "hi", "hello", "yo",
     ];
     let words: Vec<&str> = rest
