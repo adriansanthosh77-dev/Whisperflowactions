@@ -14,4 +14,7 @@ ureq = { version = "2", features = ["json"] }
 msedge-tts = "0.4"
 sherpa-onnx = "2.0.3"
 rodio = "0.20"
+cpal = "0.15"
 rustls = { version = "0.23", features = ["ring"] }
+fastembed = "7.8.1"
+regex = "1"

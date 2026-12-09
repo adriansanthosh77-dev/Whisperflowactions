@@ -1,11 +1,13 @@
 //! jarvis-core — planner, op model, and executors (Rust port of JARVIS).
 
 pub mod exec;
+pub mod intent;
 pub mod llm;
 pub mod op;
 pub mod plan;
 pub mod tts;
 pub mod tts_sherpa;
+pub mod wake;
 
 pub use op::Op;
 
@@ -15,6 +17,10 @@ pub fn plan(text: &str) -> Vec<Op> {
     let ops = plan::fast_plan(text);
     if !ops.is_empty() {
         return ops;
+    }
+    // Tier 1: embedding intent match (~50 ms, catches rephrasings).
+    if let Some(op) = intent::plan_intent(text) {
+        return vec![op];
     }
     let llm_ops = llm::plan_ollama(text);
     if !llm_ops.is_empty() {

@@ -334,11 +334,31 @@ impl PcExecutor {
             }
             "web_task" => {
                 let goal = op.get_str("goal").unwrap_or_else(|| op.target.clone());
-                self.web.cmd(&["task", goal.as_str()])
+                // Deterministic path: "search for X on SITE" / "search for X"
+                // opens the site's search URL directly — no agent loop needed.
+                let gl = goal.to_lowercase();
+                let parsed = gl
+                    .strip_prefix("search for ")
+                    .and_then(|rest| {
+                        rest.rsplit_once(" on ")
+                            .map(|(q, site)| (q.to_string(), site.to_string()))
+                            .or_else(|| Some((rest.to_string(), "google".to_string())))
+                    });
+                if let Some((q, site)) = parsed {
+                    if let Some(url) = web::OpenCli::search_url(&site, &q) {
+                        self.web.open_url(&url)
+                    } else {
+                        json!({"ok": false, "error": {"message": format!("unknown search site: {site}")}})
+                    }
+                } else if goal.starts_with("http") || (goal.contains('.') && !goal.contains(' ')) {
+                    self.web.open_url(&goal)
+                } else {
+                    json!({"ok": false, "error": {"message": format!("web_task needs a search or URL goal, got: {goal}")}})
+                }
             }
             "web_navigate" | "web_goto" => {
                 let url = op.get_str("url").unwrap_or_else(|| op.target.clone());
-                self.web.cmd(&["goto", url.as_str()])
+                self.web.open_url(&url)
             }
 
             // ── CLI backends: agent-reach / hex ──

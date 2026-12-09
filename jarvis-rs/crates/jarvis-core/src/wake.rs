@@ -1,0 +1,525 @@
+//! Always-on "hey jarvis" wake-word listener.
+//!
+//! Pipeline (all sherpa-onnx / ONNX Runtime, fully local):
+//!   mic (cpal) → resample 16 kHz → KeywordSpotter (zipformer KWS,
+//!   ARPAbet keywords) → on "HEY_JARVIS": capture command audio →
+//!   Silero VAD endpointing → OfflineRecognizer (Parakeet TDT int8)
+//!   → transcript → plan() → execute → speak.
+
+use sherpa_onnx::{
+    KeywordSpotter, KeywordSpotterConfig, LinearResampler, OfflineRecognizer,
+    OfflineRecognizerConfig, OfflineTransducerModelConfig, OnlineModelConfig,
+    OnlineTransducerModelConfig, SileroVadModelConfig, VadModelConfig,
+    VoiceActivityDetector,
+};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::exec::PcExecutor;
+use crate::tts;
+
+const SAMPLE_RATE: i32 = 16000;
+/// Keyword phones for "hey jarvis" (HH EY JH AA R V IH S), two stress variants.
+const KEYWORDS: &str = "HH EY1 JH AA1 R V IH0 S @HEY_JARVIS\n";
+
+fn find_dir(models: &PathBuf, prefix: &str) -> Option<PathBuf> {
+    let mut hits: Vec<PathBuf> = std::fs::read_dir(models)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.contains(prefix))
+                    .unwrap_or(false)
+        })
+        .collect();
+    hits.sort();
+    hits.pop()
+}
+
+fn models_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("JARVIS_TTS_MODELS") {
+        let p = PathBuf::from(d);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            candidates.push(d.join("models"));
+            candidates.push(d.join("..").join("models"));
+            candidates.push(d.join("..").join("..").join("models"));
+        }
+    }
+    candidates.push(PathBuf::from("models"));
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn f(path: &PathBuf, name: &str) -> String {
+    path.join(name).to_string_lossy().into_owned()
+}
+
+struct Asr {
+    recognizer: OfflineRecognizer,
+    vad: VoiceActivityDetector,
+}
+
+fn load() -> Result<Asr, String> {
+    let models = models_dir().ok_or("models dir not found")?;
+    let kws_dir = find_dir(&models, "kws-zipformer-zh-en")
+        .ok_or("KWS model pack (zh-en) not found under models/")?;
+    let asr_dir = find_dir(&models, "parakeet-tdt")
+        .ok_or("Parakeet ASR pack not found under models/")?;
+    let vad_model = models.join("silero_vad.int8.onnx");
+    if !vad_model.is_file() {
+        return Err("silero_vad.int8.onnx missing under models/".into());
+    }
+
+    // --- VAD (Silero, 16 kHz) ---
+    let mut vad_cfg = VadModelConfig::default();
+    vad_cfg.silero_vad = SileroVadModelConfig {
+        model: Some(vad_model.to_string_lossy().into_owned()),
+        threshold: 0.5,
+        min_silence_duration: 0.4,
+        min_speech_duration: 0.35,
+        window_size: 512,
+        max_speech_duration: 20.0,
+    };
+    vad_cfg.sample_rate = SAMPLE_RATE;
+    vad_cfg.num_threads = 1;
+    let vad = VoiceActivityDetector::create(&vad_cfg, 30.0).ok_or("VAD create failed")?;
+
+    // --- Offline ASR (Parakeet TDT int8) ---
+    let mut asr_cfg = OfflineRecognizerConfig::default();
+    asr_cfg.model_config.transducer = OfflineTransducerModelConfig {
+        encoder: Some(f(&asr_dir, "encoder.int8.onnx")),
+        decoder: Some(f(&asr_dir, "decoder.int8.onnx")),
+        joiner: Some(f(&asr_dir, "joiner.int8.onnx")),
+    };
+    asr_cfg.model_config.tokens = Some(f(&asr_dir, "tokens.txt"));
+    asr_cfg.model_config.model_type = Some("nemo_transducer".into());
+    asr_cfg.model_config.num_threads = 4;
+    let recognizer = OfflineRecognizer::create(&asr_cfg).ok_or("ASR create failed")?;
+
+    Ok(Asr {
+        recognizer,
+        vad,
+    })
+}
+
+/// Transcribe a 16 kHz WAV file with Parakeet — diagnostic for mic quality.
+pub fn transcribe_file(path: &str) -> Result<String, String> {
+    let asr = load()?;
+    let wave = sherpa_onnx::Wave::read(path).ok_or("read wav failed")?;
+    let mut samples = wave.samples().to_vec();
+    if wave.sample_rate() != SAMPLE_RATE {
+        // naive decimation only supports integer ratios; reject otherwise
+        let ratio = wave.sample_rate() as f64 / SAMPLE_RATE as f64;
+        if ratio.fract() != 0.0 {
+            return Err(format!("unsupported resample {} -> {SAMPLE_RATE}", wave.sample_rate()));
+        }
+        let r = ratio as usize;
+        samples = samples.iter().step_by(r).copied().collect();
+    }
+    transcribe(&asr, &samples).ok_or_else(|| "no speech recognized".into())
+}
+
+fn transcribe(asr: &Asr, samples: &[f32]) -> Option<String> {
+    let stream = asr.recognizer.create_stream();
+    stream.accept_waveform(SAMPLE_RATE, samples);
+    asr.recognizer.decode(&stream);
+    stream.get_result().map(|r| r.text).filter(|t| !t.trim().is_empty())
+}
+
+/// Start the mic capture thread. Returns (sample_rate, receiver).
+fn start_mic() -> Result<(u32, mpsc::Receiver<Vec<f32>>), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    // JARVIS_MIC=<substring> picks an input device by name; default is the
+    // system default input.
+    let wanted = std::env::var("JARVIS_MIC")
+        .ok()
+        .or_else(|| std::env::var("JARVIS_MIC_PREF").ok())
+        .unwrap_or_else(|| "realtek".to_string());
+    let device = if wanted.is_empty() {
+        host.default_input_device()
+            .ok_or("no default input device")?
+    } else {
+        let mut found = None;
+        if let Ok(devs) = host.input_devices() {
+            for d in devs {
+                let name = d.name().unwrap_or_default();
+                if name.to_lowercase().contains(&wanted.to_lowercase()) {
+                    eprintln!("[wake] mic device: {name}");
+                    found = Some(d);
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(d) => d,
+            None => {
+                eprintln!("[wake] no mic matching '{wanted}' — using default");
+                host.default_input_device()
+                    .ok_or("no default input device")?
+            }
+        }
+    };
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("input config: {e}"))?;
+    let rate = supported.sample_rate().0;
+    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let err_fn = |e| eprintln!("[wake] mic error: {e}");
+    // Force mono — the Realtek array defaults to 2 channels, and feeding
+    // interleaved stereo to VAD/ASR produces garbled transcriptions.
+    let mut base: cpal::StreamConfig = supported.clone().into();
+    base.channels = 1;
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => {
+            let config = base.clone();
+            device
+                .build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let _ = tx.send(data.to_vec());
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("input stream f32: {e}"))?
+        }
+        cpal::SampleFormat::I16 => {
+            let config = base.clone();
+            let tx2 = tx.clone();
+            device
+                .build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let _ = tx2.send(
+                            data.iter().map(|s| *s as f32 / 32768.0).collect(),
+                        );
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("input stream i16: {e}"))?
+        }
+        other => return Err(format!("unsupported sample format: {other:?}")),
+    };
+    stream.play().map_err(|e| format!("stream play: {e}"))?;
+    // The daemon owns the process for its lifetime — leaking keeps the
+    // cpal stream alive without an extra ownership dance.
+    Box::leak(Box::new(stream));
+    Ok((rate, rx))
+}
+
+enum Phase {
+    Idle,
+    Listening { deadline: Instant },
+}
+
+/// Run the wake-word loop. Blocks forever; intended as `jarvis wake`.
+///
+/// Wake detection is ASR-based: Silero VAD segments the mic stream, Parakeet
+/// transcribes each utterance, and a transcript containing "jarvis" triggers
+/// the command phase. Saying "hey jarvis <command>" in one breath executes
+/// immediately; "hey jarvis" alone arms a ~10 s window for the next utterance.
+pub fn run() -> Result<(), String> {
+    let t0 = Instant::now();
+    let asr = load()?;
+    eprintln!("[wake] models loaded in {:.1}s", t0.elapsed().as_secs_f32());
+
+    let (mic_rate, rx) = start_mic()?;
+    eprintln!("[wake] mic @ {mic_rate} Hz — say \"hey jarvis\"");
+
+    let resampler = if mic_rate != SAMPLE_RATE as u32 {
+        Some(LinearResampler::create(mic_rate as i32, SAMPLE_RATE).ok_or("resampler")?)
+    } else {
+        None
+    };
+
+    let mut phase = Phase::Idle;
+    let executor = PcExecutor::new();
+    // Optional: dump the first ~8 s of resampled mic audio for verification.
+    let dump_path = std::env::var("JARVIS_WAKE_DUMP").ok();
+    let mut dump_buf: Vec<f32> = Vec::new();
+    let mut dump_done = dump_path.is_none();
+    // Warm the TTS model and pre-render the "Yes?" ack in the background.
+    std::thread::spawn(crate::tts_sherpa::warm);
+    crate::tts::prime_ack();
+
+    loop {
+        let chunk = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(c) => c,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Phase::Listening { deadline } = phase {
+                    if Instant::now() > deadline {
+                        eprintln!("[wake] command timeout — re-arming");
+                        phase = Phase::Idle;
+                    }
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("mic closed".into()),
+        };
+        let samples = match &resampler {
+            Some(r) => r.resample(&chunk, false),
+            None => chunk,
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        if std::env::var("JARVIS_WAKE_DEBUG").is_ok() {
+            let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+            eprintln!("[wake] chunk {} samples, rms {:.4}", samples.len(), rms);
+        }
+        if !dump_done {
+            dump_buf.extend_from_slice(&samples);
+            if dump_buf.len() >= SAMPLE_RATE as usize * 8 {
+                if let Some(p) = &dump_path {
+                    let ok = write_wav16(p, &dump_buf, SAMPLE_RATE);
+                    eprintln!("[wake] dumped {} samples to {p} (ok={ok})", dump_buf.len());
+                }
+                dump_buf.clear();
+                dump_done = true;
+            }
+        }
+
+        asr.vad.accept_waveform(&samples);
+        // Drain every completed speech segment.
+        while let Some(seg) = asr.vad.front() {
+            let audio: Vec<f32> = seg.samples().to_vec();
+            let seg_dur = audio.len() as f32 / SAMPLE_RATE as f32;
+            asr.vad.pop();
+            if let Ok(dir) = std::env::var("JARVIS_WAKE_SEGDIR") {
+                static SEG_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SEG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = write_wav16(&format!("{dir}/seg_{n:04}.wav"), &audio, SAMPLE_RATE);
+            }
+            let Some(text) = transcribe(&asr, &audio) else {
+                eprintln!("[wake] segment {seg_dur:.2}s — no text");
+                continue;
+            };
+            eprintln!("[wake] heard ({seg_dur:.2}s): {text}");
+            match phase {
+                Phase::Idle => {
+                    if let Some(cmd) = wake_split(&text) {
+                        if cmd.is_empty() {
+                            eprintln!("[wake] trigger — listening for command");
+                            tts::speak_yes();
+                            phase = Phase::Listening {
+                                deadline: Instant::now() + Duration::from_secs(10),
+                            };
+                        } else {
+                            handle_command(&executor, &cmd);
+                        }
+                    }
+                }
+                Phase::Listening { deadline } => {
+                    // A repeated wake word just re-arms the window.
+                    if let Some(cmd) = wake_split(&text) {
+                        if cmd.is_empty() {
+                            eprintln!("[wake] wake repeated — still listening");
+                            tts::speak_yes();
+                            phase = Phase::Listening {
+                                deadline: Instant::now() + Duration::from_secs(10),
+                            };
+                            continue;
+                        }
+                        handle_command(&executor, &cmd);
+                    } else {
+                        handle_command(&executor, &text);
+                    }
+                    phase = Phase::Idle;
+                    let _ = deadline;
+                }
+            }
+        }
+        // Listening timeout while audio still flows.
+        if let Phase::Listening { deadline } = phase {
+            if Instant::now() > deadline {
+                eprintln!("[wake] command timeout — re-arming");
+                phase = Phase::Idle;
+            }
+        }
+    }
+}
+
+/// Split a transcript on the wake word. Parakeet often hears "hey jarvis"
+/// as "hey javis"/"hey service"/"hey hijab" etc — match phonetically close
+/// variants, requiring a greeting prefix for the ambiguous ones.
+fn wake_split(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    // Strong variants: safe to match anywhere.
+    for v in ["jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jarvis's"] {
+        if let Some(idx) = find_word(&lower, v) {
+            return Some(clean_remainder(&text[idx + v.len()..]));
+        }
+    }
+    // Ambiguous variants: require a greeting shortly before.
+    for v in ["service", "travis", "hijab", "jarvid", "charis"] {
+        if let Some(idx) = find_word(&lower, v) {
+            let prefix = &lower[..idx];
+            let tail = prefix.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            let _ = tail;
+            let window = &prefix[prefix.len().saturating_sub(20)..];
+            if window.contains("hey") || window.contains("okay") || window.contains("ok ")
+                || window.contains("hi ") || window.trim().is_empty() || prefix.trim().is_empty()
+            {
+                return Some(clean_remainder(&text[idx + v.len()..]));
+            }
+        }
+    }
+    None
+}
+
+/// Strip repeated wake words, greetings and punctuation from the text after
+/// the first wake token. Returns "" when nothing but wake words remain —
+/// i.e. a bare "hey jarvis" with no inline command.
+fn clean_remainder(rest: &str) -> String {
+    const WAKE_WORDS: &[&str] = &[
+        "jarvis", "javis", "javes", "jarviz", "jervis", "jarvid", "charis",
+        "service", "travis", "hijab", "hey", "okay", "ok", "hi", "hello", "yo",
+    ];
+    let words: Vec<&str> = rest
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let kept: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| !WAKE_WORDS.contains(&w.to_lowercase().as_str()))
+        .collect();
+    // Preserve original casing/spacing roughly: join kept words with spaces.
+    kept.join(" ")
+}
+
+fn find_word(hay: &str, needle: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(i) = hay[start..].find(needle) {
+        let idx = start + i;
+        let before_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphabetic();
+        let after = idx + needle.len();
+        let after_ok = after >= hay.len()
+            || !hay.as_bytes()[after].is_ascii_alphabetic();
+        if before_ok && after_ok {
+            return Some(idx);
+        }
+        start = idx + 1;
+    }
+    None
+}
+
+/// Debug: feed a WAV file through the KWS stream and report detections.
+/// Usage: jarvis wake-test <file.wav>
+pub fn test_file(path: &str) -> Result<(), String> {
+    let models = models_dir().ok_or("models dir not found")?;
+    let kws_dir = find_dir(&models, "kws-zipformer-zh-en")
+        .ok_or("KWS model pack (zh-en) not found")?;
+    let enc = f(&kws_dir, "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx");
+    let dec = f(&kws_dir, "decoder-epoch-13-avg-2-chunk-16-left-64.onnx");
+    let joi = f(&kws_dir, "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx");
+    let mut cfg = KeywordSpotterConfig::default();
+    cfg.model_config = OnlineModelConfig {
+        transducer: OnlineTransducerModelConfig {
+            encoder: Some(enc),
+            decoder: Some(dec),
+            joiner: Some(joi),
+        },
+        tokens: Some(f(&kws_dir, "tokens.txt")),
+        num_threads: 4,
+        ..Default::default()
+    };
+    cfg.keywords_buf = Some(KEYWORDS.to_string());
+    cfg.keywords_threshold = std::env::var("KWS_THRESHOLD")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(0.15);
+    eprintln!("threshold={}", cfg.keywords_threshold);
+    let kws = KeywordSpotter::create(&cfg).ok_or("KWS create failed")?;
+    let stream = kws.create_stream();
+
+    let wave = sherpa_onnx::Wave::read(path).ok_or("cannot read wav")?;
+    eprintln!("wav: {} Hz, {} samples", wave.sample_rate(), wave.samples().len());
+    let samples: Vec<f32> = if wave.sample_rate() == SAMPLE_RATE {
+        wave.samples().to_vec()
+    } else {
+        let r = LinearResampler::create(wave.sample_rate(), SAMPLE_RATE).ok_or("resampler")?;
+        r.resample(wave.samples(), true)
+    };
+    // Feed in 100 ms chunks like live audio.
+    let chunk = if std::env::var("KWS_TINY_CHUNKS").is_ok() { SAMPLE_RATE as usize / 100 } else { (SAMPLE_RATE as usize) / 10 };
+    let mut hits = 0;
+    for c in samples.chunks(chunk.max(1)) {
+        stream.accept_waveform(SAMPLE_RATE, c);
+        if kws.is_ready(&stream) {
+            kws.decode(&stream);
+        }
+        if let Some(r) = kws.get_result(&stream) {
+            if !r.keyword.is_empty() {
+                eprintln!("HIT: {} @ {:.2}s", r.keyword, r.start_time);
+                hits += 1;
+                kws.reset(&stream);
+            }
+        }
+    }
+    stream.input_finished();
+    while kws.is_ready(&stream) {
+        kws.decode(&stream);
+        if let Some(r) = kws.get_result(&stream) {
+            if !r.keyword.is_empty() {
+                eprintln!("HIT(final): {}", r.keyword);
+                hits += 1;
+            }
+        }
+    }
+    eprintln!("done — {hits} detection(s)");
+    Ok(())
+}
+
+fn handle_command(executor: &PcExecutor, text: &str) {
+    let ops = crate::plan(text);
+    if ops.is_empty() {
+        tts::speak_async("I didn't catch a command.");
+        return;
+    }
+    for op in &ops {
+        let operation = op.operation();
+        let (ok, msg) = executor.execute(op);
+        eprintln!(
+            "[wake] {operation}: {}",
+            if ok { "ok".to_string() } else { format!("fail — {msg}") }
+        );
+    }
+    if ops.first().map(|o| o.operation()).as_deref() == Some("chat") {
+        tts::speak_async("I'm still learning that one.");
+    }
+}
+
+fn write_wav16(path: &str, samples: &[f32], rate: i32) -> bool {
+    use std::io::Write;
+    let data_len = (samples.len() * 2) as u32;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    w.extend_from_slice(&1u16.to_le_bytes()); // mono
+    w.extend_from_slice(&(rate as u32).to_le_bytes());
+    w.extend_from_slice(&(rate as u32 * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::File::create(path)
+        .and_then(|mut f| f.write_all(&w))
+        .is_ok()
+}

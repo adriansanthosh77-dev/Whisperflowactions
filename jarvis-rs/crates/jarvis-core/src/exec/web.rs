@@ -70,6 +70,39 @@ impl OpenCli {
         self.run_browser(args, DEFAULT_TIMEOUT)
     }
 
+    /// Navigate the bound tab to a URL (`opencli browser <s> open <url>`).
+    pub fn open_url(&self, url: &str) -> Value {
+        let url = if url.starts_with("http://") || url.starts_with("https://") {
+            url.to_string()
+        } else {
+            format!("https://{url}")
+        };
+        self.run_browser(&["open", url.as_str()], Duration::from_secs(45))
+    }
+
+    /// "search for X on SITE" -> deterministic site search URL.
+    /// Returns Some(url) for known sites, None otherwise.
+    pub fn search_url(site: &str, query: &str) -> Option<String> {
+        let q = url_encode(query);
+        let url = match site.to_lowercase().as_str() {
+            "youtube" => format!("https://www.youtube.com/results?search_query={q}"),
+            "google" => format!("https://www.google.com/search?q={q}"),
+            "github" => format!("https://github.com/search?q={q}"),
+            "reddit" => format!("https://www.reddit.com/search/?q={q}"),
+            "amazon" => format!("https://www.amazon.com/s?k={q}"),
+            "twitter" | "x" => format!("https://x.com/search?q={q}"),
+            "spotify" => format!("https://open.spotify.com/search/{q}"),
+            "netflix" => format!("https://www.netflix.com/search?q={q}"),
+            "maps" => format!("https://www.google.com/maps/search/{q}"),
+            "news" => format!("https://news.google.com/search?q={q}"),
+            "translate" => format!("https://translate.google.com/?sl=auto&tl=en&text={q}"),
+            "drive" => format!("https://drive.google.com/drive/search?q={q}"),
+            "gmail" => format!("https://mail.google.com/mail/u/0/#search/{q}"),
+            _ => return None,
+        };
+        Some(url)
+    }
+
     // ── element ops with [N]-index fallback (mirrors Python _run_element) ──
 
     fn state_text(&self) -> Option<String> {
@@ -148,6 +181,19 @@ impl OpenCli {
         }
         env
     }
+}
+
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn parse_output(out: super::cli::RunOutput) -> Value {

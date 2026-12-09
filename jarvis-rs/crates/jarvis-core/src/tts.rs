@@ -151,6 +151,30 @@ pub fn speak_with_backend(text: &str, backend: &str) -> Result<(), String> {
     }
 }
 
+static YES_CLIP: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Pre-render the wake acknowledgement ("Yes?") so the reply is instant.
+/// Call once at startup; falls back to normal TTS if synthesis fails.
+pub fn prime_ack() {
+    std::thread::spawn(|| {
+        if let Ok(wav) = crate::tts_sherpa::synth_supertonic("Yes?") {
+            let _ = YES_CLIP.set(wav);
+        }
+    });
+}
+
+/// Speak the cached "Yes?" clip instantly; falls back to async TTS.
+pub fn speak_yes() {
+    if let Some(wav) = YES_CLIP.get() {
+        let bytes = wav.clone();
+        std::thread::spawn(move || {
+            let _ = play_wav(&bytes);
+        });
+    } else {
+        speak_async("Yes?");
+    }
+}
+
 /// Speak via a spawned thread so callers don't block (mirrors Python's
 /// daemon-thread TTS).
 pub fn speak_async(text: &str) {

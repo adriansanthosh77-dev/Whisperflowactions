@@ -192,9 +192,9 @@ pub fn speak_pocket(text: &str) -> Result<(), String> {
     super::tts::play_wav_pub(&wav)
 }
 
-/// Speak with Supertonic 3 (fixed speaker set, sid selectable via
-/// JARVIS_SUPERTONIC_SID, default 0).
-pub fn speak_supertonic(text: &str) -> Result<(), String> {
+/// Synthesize with Supertonic 3 and return WAV bytes (no playback).
+/// Speaker sid via JARVIS_SUPERTONIC_SID (default 0).
+pub fn synth_supertonic(text: &str) -> Result<Vec<u8>, String> {
     let t0 = std::time::Instant::now();
     let tts = load_supertonic()?;
     if timing_enabled() {
@@ -219,8 +219,19 @@ pub fn speak_supertonic(text: &str) -> Result<(), String> {
         extra: Some(extra),
         ..Default::default()
     };
-    let wav = gen_to_wav(&tts, &gen, text)?;
+    gen_to_wav(&tts, &gen, text)
+}
+
+/// Speak with Supertonic 3 (fixed speaker set, sid selectable via
+/// JARVIS_SUPERTONIC_SID, default 0).
+pub fn speak_supertonic(text: &str) -> Result<(), String> {
+    let wav = synth_supertonic(text)?;
     super::tts::play_wav_pub(&wav)
+}
+
+/// Preload the default local TTS model (supertonic) without speaking.
+pub fn warm() {
+    let _ = load_supertonic();
 }
 
 /// Which local backends have model packs installed.

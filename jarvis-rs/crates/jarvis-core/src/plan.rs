@@ -77,8 +77,37 @@ const COMMON_APPS: &[&str] = &[
 
 /// The full deterministic fast-plan. Returns empty vec when the command needs
 /// the (unported) LLM planner.
+/// Normalize a transcript for matching: lowercase, strip trailing
+/// punctuation, and peel leading filler ("can you", "please", wake words…).
+pub(crate) fn normalize(raw: &str) -> String {
+    let mut t = raw.trim().to_lowercase();
+    while t.ends_with(|c: char| matches!(c, '?' | '!' | '.' | ',' | ';' | ':' | '"' | '\'')) {
+        t.pop();
+    }
+    let mut t = t.trim().to_string();
+    const FILLERS: &[&str] = &[
+        "can you ", "could you ", "would you ", "will you ", "wont you ",
+        "please ", "hey ", "okay ", "ok ", "hi ", "hello ",
+        "jarvis ", "javis ", "javes ", "jarviz ", "jervis ", "service ",
+        "i want you to ", "i need you to ", "i'd like you to ",
+        "tell me ", "go ahead and ", "just ", "now ",
+    ];
+    loop {
+        let mut hit = false;
+        for f in FILLERS {
+            if let Some(rest) = t.strip_prefix(f) {
+                t = rest.trim_start().to_string();
+                hit = true;
+                break;
+            }
+        }
+        if !hit { break; }
+    }
+    t
+}
+
 pub fn fast_plan(raw: &str) -> Vec<Op> {
-    let t = raw.trim().to_lowercase();
+    let t = normalize(raw);
     if t.is_empty() { return vec![]; }
 
     // ── dictate into field (checked early — contains "type") ──
@@ -100,6 +129,28 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             d.insert("field".into(), c[2].clone().into());
             d.insert("text".into(), c[1].clone().into());
             return vec![op("desktop_type", "", d, 0.94, raw)];
+        }
+    }
+
+    // ── site search: "go to youtube and search for X", "youtube search X" ──
+    const SITES: &str = "youtube|google|github|reddit|amazon|twitter|x|spotify|netflix|maps|news|translate|drive|calendar|docs|gmail";
+    let site_pats: &[(&str, bool)] = &[
+        // (pattern, site_is_group1)
+        (r"(?i)^(?:go to|open|visit)\s+(?:the\s+)?(SITE)\s+and\s+search\s+(?:for\s+)?(.+)$", true),
+        (r"(?i)^(SITE)\s+search\s+(?:for\s+)?(.+)$", true),
+        (r"(?i)^search\s+(?:for\s+)?(.+?)\s+on\s+(SITE)$", false),
+    ];
+    for (pat_t, site_first) in site_pats {
+        let pat = pat_t.replace("SITE", SITES);
+        if let Some(c) = caps(&re(&pat), &t) {
+            if c.len() >= 3 {
+                let (site, q) = if *site_first { (c[1].clone(), c[2].clone()) } else { (c[2].clone(), c[1].clone()) };
+                let mut d = OpData::new();
+                d.insert("operation".into(), "web_task".into());
+                d.insert("goal".into(), format!("search for {q} on {site}").into());
+                d.insert("safety_level".into(), "safe".into());
+                return vec![op("web_task", "", d, 0.95, raw)];
+            }
         }
     }
 
@@ -182,6 +233,7 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         (r"(?i)^press\s+(?:the\s+)?(.+?)(?:\s+(?:key|button))?$", "web_click", "target"),
         (r#"(?i)^type\s+[\"']?(.+?)[\"']?\s+(?:in|into|to)\s+(?:the\s+)?(.+?)(?:\s+(?:field|box|input))?$"#, "web_type", "text"),
         (r#"(?i)^fill\s+(?:in\s+)?(?:the\s+)?(.+?)\s+(?:with|as)\s+[\"']?(.+?)[\"']?$"#, "web_fill", "value"),
+        (r#"(?i)^search\s+(?:the\s+)?(?:web|online|internet)\s+(?:for\s+)?[\"']?(.+?)[\"']?$"#, "web_task", ""),
         (r#"(?i)^search\s+(?:for\s+)?[\"']?(.+?)[\"']?$"#, "web_task", ""),
         (r"(?i)^scroll\s+(down|up|to\s+top|to\s+bottom)$", "web_scroll", "direction"),
         (r"(?i)^go\s+back$", "web_back", ""),

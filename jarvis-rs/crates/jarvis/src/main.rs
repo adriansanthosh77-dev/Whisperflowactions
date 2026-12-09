@@ -60,6 +60,40 @@ fn main() {
         return;
     }
 
+    if args[0] == "wake-test" {
+        let path = args.get(1).cloned().unwrap_or_default();
+        if path.is_empty() {
+            eprintln!("usage: jarvis wake-test <file.wav>");
+            std::process::exit(2);
+        }
+        if let Err(e) = jarvis_core::wake::test_file(&path) {
+            eprintln!("wake-test error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args[0] == "transcribe" {
+        let path = args.get(1).cloned().unwrap_or_default();
+        if path.is_empty() {
+            eprintln!("usage: jarvis transcribe <file.wav>");
+            std::process::exit(2);
+        }
+        match jarvis_core::wake::transcribe_file(&path) {
+            Ok(t) => println!("{t}"),
+            Err(e) => { eprintln!("transcribe error: {e}"); std::process::exit(1); }
+        }
+        return;
+    }
+
+    if args[0] == "wake" {
+        if let Err(e) = jarvis_core::wake::run() {
+            eprintln!("wake error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args[0] == "listen" {
         listen_loop();
         return;
