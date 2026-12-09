@@ -73,6 +73,19 @@ fn main() {
         return;
     }
 
+    if args[0] == "stream-test" {
+        let path = args.get(1).cloned().unwrap_or_default();
+        if path.is_empty() {
+            eprintln!("usage: jarvis stream-test <file.wav>");
+            std::process::exit(2);
+        }
+        if let Err(e) = jarvis_core::wake::stream_file(&path) {
+            eprintln!("stream-test error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args[0] == "transcribe" {
         let path = args.get(1).cloned().unwrap_or_default();
         if path.is_empty() {

@@ -152,6 +152,12 @@ fn online_config(dir: &PathBuf) -> Result<OnlineRecognizerConfig, String> {
         joiner: Some(pick_model(dir, "joiner-").ok_or("stream joiner missing")?),
     };
     cfg.model_config.tokens = Some(f(dir, "tokens.txt"));
+    // Larger packs (2023-06-26+) ship bpe.model and need explicit modeling.
+    let bpe = dir.join("bpe.model");
+    if bpe.is_file() {
+        cfg.model_config.modeling_unit = Some("bpe".into());
+        cfg.model_config.bpe_vocab = Some(bpe.to_string_lossy().into_owned());
+    }
     cfg.model_config.num_threads = 2;
     cfg.model_config.provider = Some("cpu".into());
     cfg.decoding_method = Some("greedy_search".into());
@@ -220,7 +226,11 @@ fn load(with_online: bool) -> Result<Asr, String> {
         && !std::env::var("JARVIS_WAKE_ASR_ONLY").is_ok()
         && std::env::var("JARVIS_WAKE_STREAMING").map(|v| v != "0").unwrap_or(true);
     let online = if want_online {
-        match find_dir(&models, "streaming-zipformer-en") {
+        // Prefer the accurate 2023-06-26 pack; JARVIS_STREAM_PACK=<substring>
+        // overrides, and any other streaming-zipformer-en pack is the fallback.
+        let pref = std::env::var("JARVIS_STREAM_PACK")
+            .unwrap_or_else(|_| "streaming-zipformer-en-2023".into());
+        match find_dir(&models, &pref).or_else(|| find_dir(&models, "streaming-zipformer-en")) {
             Some(d) => match online_config(&d) {
                 Ok(cfg) => OnlineRecognizer::create(&cfg),
                 Err(e) => {
@@ -397,6 +407,16 @@ pub fn run() -> Result<(), String> {
     });
     let kws_stream = asr.kws.create_stream();
     let streaming = asr.online.is_some();
+    // Command transcription source:
+    //   hybrid (default) — streaming ASR supplies early-wake partials only;
+    //     VAD+Parakeet transcribes commands (far more accurate on real mics).
+    //   streaming — endpoint events carry the command text (fastest, but
+    //     the zipformer models mishear real speech badly — see wake_run.log).
+    //   JARVIS_WAKE_STREAM_ASR=streaming|hybrid|parakeet
+    let stream_cmds = streaming
+        && std::env::var("JARVIS_WAKE_STREAM_ASR")
+            .map(|v| v == "streaming")
+            .unwrap_or(false);
     let online_stream = asr.online.as_ref().map(|r| r.create_stream());
     // Wake modes:
     //   default (hybrid) — KWS arms the listen window fast; transcript
@@ -520,6 +540,11 @@ pub fn run() -> Result<(), String> {
                         .map(|r| r.text.trim().to_string())
                         .unwrap_or_default();
                     rec.reset(stream);
+                    // Hybrid mode: endpoints only reset the partial stream —
+                    // VAD+Parakeet owns command transcription.
+                    if !stream_cmds {
+                        continue;
+                    }
                     if text.is_empty() {
                         continue;
                     }
@@ -556,7 +581,7 @@ pub fn run() -> Result<(), String> {
                 let n = SEG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let _ = write_wav16(&format!("{dir}/seg_{n:04}.wav"), &audio, SAMPLE_RATE);
             }
-            if streaming {
+            if stream_cmds {
                 // VAD still segments (for SEGDIR dumps) but transcription
                 // comes from the online stream's endpoint events instead.
                 continue;
@@ -726,6 +751,62 @@ fn find_word(hay: &str, needle: &str) -> Option<usize> {
         start = idx + 1;
     }
     None
+}
+
+/// Debug: transcribe a WAV through the streaming recognizer and print each
+/// endpoint segment — offline accuracy check for the wake-path ASR.
+/// Usage: jarvis stream-test <file.wav>
+pub fn stream_file(path: &str) -> Result<(), String> {
+    let models = models_dir().ok_or("models dir not found")?;
+    let pref = std::env::var("JARVIS_STREAM_PACK")
+        .unwrap_or_else(|_| "streaming-zipformer-en-2023".into());
+    let dir = find_dir(&models, &pref)
+        .or_else(|| find_dir(&models, "streaming-zipformer-en"))
+        .ok_or("streaming ASR pack not found")?;
+    eprintln!("[stream-test] pack={}", dir.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+    let rec = OnlineRecognizer::create(&online_config(&dir)?).ok_or("stream ASR create failed")?;
+    let stream = rec.create_stream();
+    let wave = sherpa_onnx::Wave::read(path).ok_or("cannot read wav")?;
+    let samples: Vec<f32> = if wave.sample_rate() == SAMPLE_RATE {
+        wave.samples().to_vec()
+    } else {
+        let r = LinearResampler::create(wave.sample_rate(), SAMPLE_RATE).ok_or("resampler")?;
+        r.resample(wave.samples(), true)
+    };
+    for c in samples.chunks((SAMPLE_RATE as usize) / 10) {
+        stream.accept_waveform(SAMPLE_RATE, c);
+        while rec.is_ready(&stream) {
+            rec.decode(&stream);
+            if rec.is_endpoint(&stream) {
+                let text = rec
+                    .get_result(&stream)
+                    .map(|r| r.text.trim().to_string())
+                    .unwrap_or_default();
+                rec.reset(&stream);
+                if !text.is_empty() {
+                    println!("[endpoint] {text}");
+                }
+            }
+        }
+    }
+    // Tail padding lets trailing phonemes flush, then finish the stream.
+    let tail = vec![0.0f32; SAMPLE_RATE as usize]; // 1s — endpoint rules need ~0.4s trailing silence
+    stream.accept_waveform(SAMPLE_RATE, &tail);
+    stream.input_finished();
+    while rec.is_ready(&stream) {
+        rec.decode(&stream);
+        if rec.is_endpoint(&stream) {
+            let text = rec
+                .get_result(&stream)
+                .map(|r| r.text.trim().to_string())
+                .unwrap_or_default();
+            rec.reset(&stream);
+            if !text.is_empty() {
+                println!("[endpoint] {text}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Debug: feed a WAV file through the KWS stream and report detections.
