@@ -18,15 +18,25 @@ You are continuing development of **JARVIS-RS**, a Rust port of the JARVIS voice
 
 ```
 mic (cpal, Realtek array preferred — AM-C1 device records silence)
+  → 16kHz mono f32
   → Silero VAD segments utterances (0.4s silence endpoint)
-  → Parakeet Unified EN 0.6B int8 (sherpa-onnx ONNX, models/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8/)
-  → transcript containing "jarvis"/"javis"/"javes"/"jilis"/etc → wake
-  → "Yes?" = cached TTS clip (~50ms reflex)
-  → command transcript → plan() cascade:
+  → KWS zipformer streams every chunk (sherpa-onnx-kws-zipformer-gigaspeech,
+    English BPE pack — the zh-en pack NEVER fires on English speech;
+    JARVIS_KWS_PACK=zh-en|gigaspeech|... selects models/sherpa-onnx-kws-<name>)
+    KWS hit → "Yes?" + arm 10s command window (~100-300ms, mid-utterance)
+  → every VAD segment → Parakeet Unified EN 0.6B int8 decode
+    (skipped while Idle when JARVIS_WAKE_KWS_ONLY=1)
+  → wake_split() transcript fuzzy match (jarvis/javis/javes/jilis/etc);
+    ambiguous variants (service/travis/hijab/charis) REQUIRE a KWS hit
+    within last 8s; strong variants work on text alone
+    → "Yes?" = cached WAV through persistent rodio stream (~10ms)
+  → command text → plan() cascade:
       Tier 0 fast_plan regex (~1ms, ~120 ops)
       Tier 1 intent::match_intent — fastembed all-MiniLM-L6-v2 cosine vs intents.json (~55 intents)
       Tier 2 llm::plan_ollama — Ollama /api/chat, llama3.2:1b, only on low confidence
       → smart_fallback heuristics → teach prompt
+  → commands execute on a dedicated worker thread (audio loop never
+    blocks on slow agent-desktop/opencli/web_task ops); ops run in order
   → PcExecutor dispatch (~120 ops): native input (enigo), agent-desktop CLI, opencli, agent-reach, hex
   → spoken reply via sherpa-onnx TTS (supertonic-3 int8 default → pocket → edge → System.Speech), rodio/WASAPI playback
 ```
@@ -49,7 +59,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 - `silero_vad.int8.onnx` — VAD
 - `sherpa-onnx-supertonic-3-tts-int8-2026-05-11/`, `sherpa-onnx-pocket-tts-int8-2026-01-26/` — TTS
 - `fastembed/` — MiniLM embeddings cache
-- KWS zipformer packs exist but are UNUSED (wake detection is transcript-based, not KWS)
+- KWS zipformer packs: gigaspeech (English, BPE keywords — USE THIS) and zh-en (ARPAbet — does NOT detect English "hey jarvis", verified on real mic capture). Select via `JARVIS_KWS_PACK`.
 
 ## External deps on this machine
 
@@ -59,7 +69,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 
 ## Env vars
 
-`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `JARVIS_TTS` (supertonic|pocket|edge|speech|auto), `JARVIS_TTS_THREADS`, `JARVIS_SUPERTONIC_STEPS/SPEED/SID`, `JARVIS_POCKET_VOICE`, `JARVIS_WAKE_DUMP`, `JARVIS_WAKE_DEBUG`, `KWS_THRESHOLD`, `KWS_TINY_CHUNKS`, `HEX_BIN`, `TTS_VOICE`
+`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `JARVIS_TTS` (supertonic|pocket|edge|speech|auto), `JARVIS_TTS_THREADS`, `JARVIS_SUPERTONIC_STEPS/SPEED/SID`, `JARVIS_POCKET_VOICE`, `JARVIS_WAKE_DUMP`, `JARVIS_WAKE_DEBUG`, `KWS_THRESHOLD`, `KWS_TINY_CHUNKS`, `JARVIS_KWS_PACK` (zh-en|gigaspeech), `JARVIS_WAKE_KWS_ONLY` (skip ASR while idle), `JARVIS_WAKE_ASR_ONLY` (legacy transcript-only wake), `HEX_BIN`, `TTS_VOICE`
 
 ## Verified working
 
@@ -84,7 +94,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 ```
 jarvis.exe --plan "close youtube"        # dry-run any command
 jarvis.exe transcribe <wav>              # offline ASR test
-jarvis.exe wake-test <wav>               # offline KWS test (legacy)
+jarvis.exe wake-test <wav>               # offline KWS test (set JARVIS_KWS_PACK first)
 jarvis.exe wake                          # live listener (log to file!)
 jarvis.exe listen                        # push-to-talk via Hex dictation
 jarvis.exe tts supertonic "text"         # TTS backend test
