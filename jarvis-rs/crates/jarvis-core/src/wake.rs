@@ -1,10 +1,11 @@
 //! Always-on "hey jarvis" wake-word listener.
 //!
 //! Pipeline (all sherpa-onnx / ONNX Runtime, fully local):
-//!   mic (cpal) → resample 16 kHz → KeywordSpotter (zipformer KWS,
-//!   ARPAbet keywords) → on "HEY_JARVIS": capture command audio →
-//!   Silero VAD endpointing → OfflineRecognizer (Parakeet TDT int8)
-//!   → transcript → plan() → execute → speak.
+//!   mic (cpal) → resample 16 kHz → streaming KeywordSpotter (zipformer
+//!   KWS, ARPAbet "hey jarvis") arms the listen window AND Silero VAD
+//!   segments speech → OfflineRecognizer (Parakeet TDT int8) transcribes
+//!   command audio (transcript "jarvis"-variant matching is the fallback
+//!   wake path) → plan() → execute → speak.
 
 use sherpa_onnx::{
     KeywordSpotter, KeywordSpotterConfig, LinearResampler, OfflineRecognizer,
@@ -63,15 +64,82 @@ fn f(path: &PathBuf, name: &str) -> String {
     path.join(name).to_string_lossy().into_owned()
 }
 
+/// Pick a model file inside a KWS pack dir: `<prefix>*`, preferring the
+/// `.int8.onnx` variant (zh-en ships fp32 decoders, gigaspeech ships int8).
+fn pick_model(dir: &PathBuf, prefix: &str) -> Option<String> {
+    let mut cands: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let n = p.file_name()?.to_str()?.to_string();
+            (p.is_file() && n.starts_with(prefix) && (n.ends_with(".onnx")))
+                .then(|| p.to_string_lossy().into_owned())
+        })
+        .collect();
+    cands.sort();
+    cands
+        .iter()
+        .find(|p| p.ends_with(".int8.onnx"))
+        .or_else(|| cands.first())
+        .cloned()
+}
+
+/// KWS pack dir: JARVIS_KWS_PACK=<substring> overrides the default zh-en pack.
+fn kws_pack_dir(models: &PathBuf) -> Option<PathBuf> {
+    let pref = std::env::var("JARVIS_KWS_PACK")
+        .unwrap_or_else(|_| "kws-zipformer-zh-en".into());
+    find_dir(models, &pref)
+}
+
+/// Keyword encoding for the spotter. Packs differ: zh-en uses ARPAbet
+/// phones, gigaspeech uses BPE tokens (with ▁ word-boundary markers).
+/// JARVIS_KWS_KEYWORDS overrides everything.
+fn kws_keywords(pack_name: &str) -> String {
+    if let Ok(k) = std::env::var("JARVIS_KWS_KEYWORDS") {
+        return k;
+    }
+    if pack_name.contains("gigaspeech") {
+        // BPE tokens for "HEY JARVIS" (+ "OK JARVIS", "HI JARVIS") —
+        // tokenized with the pack's own bpe.model.
+        return "▁HE Y ▁JA R VI S @HEY_JARVIS\n▁O K ▁JA R VI S @OK_JARVIS\n▁HI ▁JA R VI S @HI_JARVIS\n".into();
+    }
+    KEYWORDS.to_string()
+}
+
+fn kws_config(kws_dir: &PathBuf) -> Result<KeywordSpotterConfig, String> {
+    let pack_name = kws_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mut cfg = KeywordSpotterConfig::default();
+    cfg.model_config = OnlineModelConfig {
+        transducer: OnlineTransducerModelConfig {
+            encoder: Some(pick_model(kws_dir, "encoder").ok_or("kws encoder missing")?),
+            decoder: Some(pick_model(kws_dir, "decoder").ok_or("kws decoder missing")?),
+            joiner: Some(pick_model(kws_dir, "joiner").ok_or("kws joiner missing")?),
+        },
+        tokens: Some(f(kws_dir, "tokens.txt")),
+        num_threads: 2,
+        ..Default::default()
+    };
+    cfg.keywords_buf = Some(kws_keywords(&pack_name));
+    cfg.keywords_threshold = std::env::var("KWS_THRESHOLD")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(0.15);
+    Ok(cfg)
+}
+
 struct Asr {
     recognizer: OfflineRecognizer,
     vad: VoiceActivityDetector,
+    kws: KeywordSpotter,
 }
 
 fn load() -> Result<Asr, String> {
     let models = models_dir().ok_or("models dir not found")?;
-    let kws_dir = find_dir(&models, "kws-zipformer-zh-en")
-        .ok_or("KWS model pack (zh-en) not found under models/")?;
+    let kws_dir = kws_pack_dir(&models)
+        .ok_or("KWS model pack not found under models/")?;
     let asr_dir = find_dir(&models, "parakeet-unified")
         .or_else(|| find_dir(&models, "parakeet-tdt"))
         .ok_or("Parakeet ASR pack not found under models/")?;
@@ -106,9 +174,20 @@ fn load() -> Result<Asr, String> {
     asr_cfg.model_config.num_threads = 4;
     let recognizer = OfflineRecognizer::create(&asr_cfg).ok_or("ASR create failed")?;
 
+    // --- Streaming KWS (zipformer, ARPAbet "hey jarvis") ---
+    // Runs on the same 16 kHz stream as the VAD and fires ~100-300 ms after
+    // the keyword ends — long before the VAD segment closes. This is the
+    // primary wake gate; transcript matching is the fallback.
+    let kws_cfg = kws_config(&kws_dir)?;
+    eprintln!("[wake] kws pack={} threshold={}",
+        kws_dir.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+        kws_cfg.keywords_threshold);
+    let kws = KeywordSpotter::create(&kws_cfg).ok_or("KWS create failed")?;
+
     Ok(Asr {
         recognizer,
         vad,
+        kws,
     })
 }
 
@@ -226,10 +305,15 @@ enum Phase {
 
 /// Run the wake-word loop. Blocks forever; intended as `jarvis wake`.
 ///
-/// Wake detection is ASR-based: Silero VAD segments the mic stream, Parakeet
-/// transcribes each utterance, and a transcript containing "jarvis" triggers
-/// the command phase. Saying "hey jarvis <command>" in one breath executes
-/// immediately; "hey jarvis" alone arms a ~10 s window for the next utterance.
+/// Wake detection is dual-path: the streaming KeywordSpotter fires on the
+/// "hey jarvis" phoneme sequence (~100-300 ms, before VAD closes the
+/// segment) and arms the command window immediately; in parallel, Silero
+/// VAD segments the mic stream and Parakeet transcribes each utterance —
+/// a transcript containing a "jarvis"-family word is the fallback trigger
+/// (ambiguous ASR mishearings require a recent KWS hit unless
+/// JARVIS_WAKE_ASR_ONLY=1; JARVIS_WAKE_KWS_ONLY=1 skips Idle ASR entirely).
+/// Saying "hey jarvis <command>" in one breath executes immediately;
+/// "hey jarvis" alone arms a ~10 s window for the next utterance.
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let asr = load()?;
@@ -245,7 +329,29 @@ pub fn run() -> Result<(), String> {
     };
 
     let mut phase = Phase::Idle;
-    let executor = PcExecutor::new();
+    // Commands execute on a dedicated worker so a slow op (agent-desktop,
+    // opencli, web_task agent loop) can never stall the audio loop — wake
+    // words and command audio keep flowing while the previous command runs.
+    // Commands queue and execute in order.
+    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let executor = PcExecutor::new();
+        for text in cmd_rx.iter() {
+            run_command(&executor, &text);
+        }
+    });
+    let kws_stream = asr.kws.create_stream();
+    // Wake modes:
+    //   default (hybrid) — KWS arms the listen window fast; transcript
+    //     "jarvis"-family matches still work, but ambiguous ASR
+    //     mishearings ("service"/"travis"/"hijab") require a recent KWS hit.
+    //   JARVIS_WAKE_KWS_ONLY=1 — Idle ignores transcripts entirely; only the
+    //     KWS spotter can arm the window (max CPU savings, needs good KWS).
+    //   JARVIS_WAKE_ASR_ONLY=1 — ignore KWS; old transcript-only behavior.
+    let kws_only = std::env::var("JARVIS_WAKE_KWS_ONLY").is_ok();
+    let asr_only = std::env::var("JARVIS_WAKE_ASR_ONLY").is_ok();
+    let mut last_kws_hit = Instant::now() - Duration::from_secs(3600);
+    let mut acked = false; // "Yes?" already spoken for the current window
     // Optional: dump the first ~8 s of resampled mic audio for verification.
     let dump_path = std::env::var("JARVIS_WAKE_DUMP").ok();
     let mut dump_buf: Vec<f32> = Vec::new();
@@ -291,6 +397,37 @@ pub fn run() -> Result<(), String> {
             }
         }
 
+        // Streaming KWS on the same 16 kHz stream — fires while the utterance
+        // is still in progress, ~100-300 ms after "jarvis" ends.
+        if !asr_only {
+            kws_stream.accept_waveform(SAMPLE_RATE, &samples);
+            while asr.kws.is_ready(&kws_stream) {
+                asr.kws.decode(&kws_stream);
+            }
+            if let Some(r) = asr.kws.get_result(&kws_stream) {
+                if !r.keyword.is_empty() {
+                    eprintln!("[wake] kws hit: {}", r.keyword);
+                    last_kws_hit = Instant::now();
+                    asr.kws.reset(&kws_stream);
+                    match phase {
+                        Phase::Idle => {
+                            tts::speak_yes();
+                            acked = true;
+                            phase = Phase::Listening {
+                                deadline: Instant::now() + Duration::from_secs(10),
+                            };
+                        }
+                        Phase::Listening { .. } => {
+                            // Repeated wake inside the window — extend it.
+                            phase = Phase::Listening {
+                                deadline: Instant::now() + Duration::from_secs(10),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
         asr.vad.accept_waveform(&samples);
         // Drain every completed speech segment.
         while let Some(seg) = asr.vad.front() {
@@ -302,41 +439,72 @@ pub fn run() -> Result<(), String> {
                 let n = SEG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let _ = write_wav16(&format!("{dir}/seg_{n:04}.wav"), &audio, SAMPLE_RATE);
             }
-            let Some(text) = transcribe(&asr, &audio) else {
-                eprintln!("[wake] segment {seg_dur:.2}s — no text");
+            // In KWS-only mode, Idle segments skip the expensive ASR decode
+            // entirely — the spotter is the only wake gate. Hybrid mode still
+            // transcribes everything but gates ambiguous variants below.
+            let in_listening = matches!(phase, Phase::Listening { .. });
+            let kws_recent = last_kws_hit.elapsed() < Duration::from_millis(1500);
+            let do_asr = in_listening
+                || asr_only
+                || (!kws_only || kws_recent);
+            let text = if do_asr {
+                transcribe(&asr, &audio)
+            } else {
+                None
+            };
+            let Some(text) = text else {
+                if !do_asr {
+                    eprintln!("[wake] segment {seg_dur:.2}s — skipped (kws idle)");
+                } else {
+                    eprintln!("[wake] segment {seg_dur:.2}s — no text");
+                }
                 continue;
             };
             eprintln!("[wake] heard ({seg_dur:.2}s): {text}");
             match phase {
                 Phase::Idle => {
-                    if let Some(cmd) = wake_split(&text) {
+                    if let Some((cmd, strong)) = wake_split(&text) {
+                        // Ambiguous ASR variants ("service"/"travis"/"hijab")
+                        // only count when the KWS spotter recently fired —
+                        // otherwise TV dialogue triggers us constantly.
+                        let kws_recent = last_kws_hit.elapsed() < Duration::from_secs(8);
+                        if !strong && !kws_recent && !asr_only {
+                            eprintln!("[wake] ignored ambiguous wake variant (no kws hit)");
+                            continue;
+                        }
                         if cmd.is_empty() {
-                            eprintln!("[wake] trigger — listening for command");
-                            tts::speak_yes();
+                            if !acked {
+                                tts::speak_yes();
+                                acked = true;
+                            }
                             phase = Phase::Listening {
                                 deadline: Instant::now() + Duration::from_secs(10),
                             };
                         } else {
-                            handle_command(&executor, &cmd);
+                            let _ = cmd_tx.send(cmd);
+                            acked = false;
                         }
                     }
                 }
                 Phase::Listening { deadline } => {
                     // A repeated wake word just re-arms the window.
-                    if let Some(cmd) = wake_split(&text) {
+                    if let Some((cmd, _)) = wake_split(&text) {
                         if cmd.is_empty() {
-                            eprintln!("[wake] wake repeated — still listening");
-                            tts::speak_yes();
+                            if !acked {
+                                tts::speak_yes();
+                                acked = true;
+                            }
                             phase = Phase::Listening {
                                 deadline: Instant::now() + Duration::from_secs(10),
                             };
                             continue;
                         }
-                        handle_command(&executor, &cmd);
+                        let _ = cmd_tx.send(cmd);
                     } else {
-                        handle_command(&executor, &text);
+                        let _ = cmd_tx.send(text);
                     }
                     phase = Phase::Idle;
+                    acked = false;
                     let _ = deadline;
                 }
             }
@@ -354,25 +522,27 @@ pub fn run() -> Result<(), String> {
 /// Split a transcript on the wake word. Parakeet often hears "hey jarvis"
 /// as "hey javis"/"hey service"/"hey hijab" etc — match phonetically close
 /// variants, requiring a greeting prefix for the ambiguous ones.
-fn wake_split(text: &str) -> Option<String> {
+/// Split a transcript on the wake word. Returns (command, is_strong):
+/// `is_strong` = matched an unambiguous "jarvis"-family word; ambiguous
+/// ASR mishearings ("service", "travis", "hijab"…) return false and only
+/// count when the KWS spotter recently fired.
+fn wake_split(text: &str) -> Option<(String, bool)> {
     let lower = text.to_lowercase();
     // Strong variants: safe to match anywhere.
     for v in ["jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jilis", "jarvis's"] {
         if let Some(idx) = find_word(&lower, v) {
-            return Some(clean_remainder(&text[idx + v.len()..]));
+            return Some((clean_remainder(&text[idx + v.len()..]), true));
         }
     }
     // Ambiguous variants: require a greeting shortly before.
     for v in ["service", "travis", "hijab", "jarvid", "charis"] {
         if let Some(idx) = find_word(&lower, v) {
             let prefix = &lower[..idx];
-            let tail = prefix.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
-            let _ = tail;
             let window = &prefix[prefix.len().saturating_sub(20)..];
             if window.contains("hey") || window.contains("okay") || window.contains("ok ")
                 || window.contains("hi ") || window.trim().is_empty() || prefix.trim().is_empty()
             {
-                return Some(clean_remainder(&text[idx + v.len()..]));
+                return Some((clean_remainder(&text[idx + v.len()..]), false));
             }
         }
     }
@@ -420,25 +590,9 @@ fn find_word(hay: &str, needle: &str) -> Option<usize> {
 /// Usage: jarvis wake-test <file.wav>
 pub fn test_file(path: &str) -> Result<(), String> {
     let models = models_dir().ok_or("models dir not found")?;
-    let kws_dir = find_dir(&models, "kws-zipformer-zh-en")
-        .ok_or("KWS model pack (zh-en) not found")?;
-    let enc = f(&kws_dir, "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx");
-    let dec = f(&kws_dir, "decoder-epoch-13-avg-2-chunk-16-left-64.onnx");
-    let joi = f(&kws_dir, "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx");
-    let mut cfg = KeywordSpotterConfig::default();
-    cfg.model_config = OnlineModelConfig {
-        transducer: OnlineTransducerModelConfig {
-            encoder: Some(enc),
-            decoder: Some(dec),
-            joiner: Some(joi),
-        },
-        tokens: Some(f(&kws_dir, "tokens.txt")),
-        num_threads: 4,
-        ..Default::default()
-    };
-    cfg.keywords_buf = Some(KEYWORDS.to_string());
-    cfg.keywords_threshold = std::env::var("KWS_THRESHOLD")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(0.15);
+    let kws_dir = kws_pack_dir(&models)
+        .ok_or("KWS model pack not found")?;
+    let cfg = kws_config(&kws_dir)?;
     eprintln!("threshold={}", cfg.keywords_threshold);
     let kws = KeywordSpotter::create(&cfg).ok_or("KWS create failed")?;
     let stream = kws.create_stream();
@@ -481,7 +635,7 @@ pub fn test_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_command(executor: &PcExecutor, text: &str) {
+fn run_command(executor: &PcExecutor, text: &str) {
     let ops = crate::plan(text);
     if ops.is_empty() {
         tts::speak_async("I didn't catch a command.");

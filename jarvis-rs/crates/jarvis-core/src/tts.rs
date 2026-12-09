@@ -16,22 +16,64 @@ fn voice_name() -> String {
     env::var("TTS_VOICE").unwrap_or_else(|_| "en-GB-RyanNeural".into())
 }
 
-/// Play WAV bytes through the default output device via rodio (WASAPI).
-fn play_wav_rodio(bytes: &[u8]) -> Result<(), String> {
-    use std::io::Cursor;
-    let (stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
-    let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
-    let decoder = rodio::Decoder::new(Cursor::new(bytes.to_vec())).map_err(|e| e.to_string())?;
-    sink.append(decoder);
-    sink.sleep_until_end();
-    drop(sink);
-    drop(stream);
-    Ok(())
+/// Persistent audio output: one rodio OutputStream+Sink owned by a dedicated
+/// thread. Creating a WASAPI stream per utterance costs ~100-500 ms — that
+/// was the "Yes?" lag. Playback requests are queued as WAV bytes and played
+/// sequentially, which also prevents overlapping speech.
+static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
+    std::sync::OnceLock::new();
+static PLAYER_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
+    if PLAYER_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let tx = AUDIO_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Cursor;
+            let fail = |msg: &str| {
+                eprintln!("[tts] {msg}");
+                PLAYER_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            };
+            let (stream, handle) = match rodio::OutputStream::try_default() {
+                Ok(v) => v,
+                Err(e) => {
+                    fail(&format!("no audio output device ({e}) — playback disabled"));
+                    return;
+                }
+            };
+            let sink = match rodio::Sink::try_new(&handle) {
+                Ok(s) => s,
+                Err(e) => {
+                    fail(&format!("sink create failed: {e}"));
+                    return;
+                }
+            };
+            for bytes in rx.iter() {
+                match rodio::Decoder::new(Cursor::new(bytes)) {
+                    Ok(dec) => {
+                        sink.append(dec);
+                        sink.sleep_until_end();
+                    }
+                    Err(e) => eprintln!("[tts] decode failed: {e}"),
+                }
+            }
+            drop(sink);
+            drop(stream);
+        });
+        tx
+    });
+    Some(tx.clone())
 }
 
+/// Play WAV bytes — queued on the persistent player when available,
+/// PowerShell SoundPlayer as fallback.
 pub(crate) fn play_wav(bytes: &[u8]) -> Result<(), String> {
-    if play_wav_rodio(bytes).is_ok() {
-        return Ok(());
+    if let Some(tx) = audio_player() {
+        if tx.send(bytes.to_vec()).is_ok() {
+            return Ok(());
+        }
     }
     let path = env::temp_dir().join(format!("jarvis_tts_{}.wav", std::process::id()));
     std::fs::File::create(&path)
@@ -157,13 +199,18 @@ static YES_CLIP: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 /// Call once at startup; falls back to normal TTS if synthesis fails.
 pub fn prime_ack() {
     std::thread::spawn(|| {
+        // Warm the persistent audio stream and pre-render "Yes?" so the
+        // wake ack is instant — no device init or synthesis on the hot path.
+        let _ = audio_player();
         if let Ok(wav) = crate::tts_sherpa::synth_supertonic("Yes?") {
             let _ = YES_CLIP.set(wav);
         }
     });
 }
 
-/// Speak the cached "Yes?" clip instantly; falls back to async TTS.
+/// Speak the cached "Yes?" clip instantly; falls back to a direct local
+/// synth (NOT the full backend chain — Edge TTS is network-bound and was
+/// the "Yes?" lag when the clip wasn't primed yet).
 pub fn speak_yes() {
     if let Some(wav) = YES_CLIP.get() {
         let bytes = wav.clone();
@@ -171,7 +218,17 @@ pub fn speak_yes() {
             let _ = play_wav(&bytes);
         });
     } else {
-        speak_async("Yes?");
+        std::thread::spawn(|| {
+            match crate::tts_sherpa::synth_supertonic("Yes?") {
+                Ok(wav) => {
+                    let _ = YES_CLIP.set(wav.clone());
+                    let _ = play_wav(&wav);
+                }
+                Err(_) => {
+                    speak("Yes?");
+                }
+            }
+        });
     }
 }
 
