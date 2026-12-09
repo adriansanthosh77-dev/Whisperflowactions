@@ -24,7 +24,13 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
     English BPE pack — the zh-en pack NEVER fires on English speech;
     JARVIS_KWS_PACK=zh-en|gigaspeech|... selects models/sherpa-onnx-kws-<name>)
     KWS hit → "Yes?" + arm 10s command window (~100-300ms, mid-utterance)
-  → every VAD segment → Parakeet Unified EN 0.6B int8 decode
+  → streaming zipformer-en-20M ASR (models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17)
+    emits PARTIAL text during speech — a strong "jarvis"-family match in a
+    partial arms the window instantly — and ENDPOINT events ~0.4s after
+    you stop talking deliver the utterance (no Parakeet decode on path).
+    Disable: JARVIS_WAKE_STREAMING=0 or JARVIS_WAKE_ASR_ONLY=1 → legacy
+    VAD+Parakeet path below.
+  → legacy path: every VAD segment → Parakeet Unified EN 0.6B int8 decode
     (skipped while Idle when JARVIS_WAKE_KWS_ONLY=1)
   → wake_split() transcript fuzzy match (jarvis/javis/javes/jilis/etc);
     ambiguous variants (service/travis/hijab/charis) REQUIRE a KWS hit
@@ -55,7 +61,8 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 
 ## Models (in `jarvis-rs/models/`, gitignored — must exist locally)
 
-- `sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8/` — ASR (same model Hex uses; int8 v3 tdt pack kept as fallback)
+- `sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8/` — ASR, legacy/fallback path + transcribe_file (wake loop uses streaming zipformer by default)
+- `sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/` — streaming ASR for the wake loop (int8, ~20M params)
 - `silero_vad.int8.onnx` — VAD
 - `sherpa-onnx-supertonic-3-tts-int8-2026-05-11/`, `sherpa-onnx-pocket-tts-int8-2026-01-26/` — TTS
 - `fastembed/` — MiniLM embeddings cache
@@ -69,7 +76,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 
 ## Env vars
 
-`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `JARVIS_TTS` (supertonic|pocket|edge|speech|auto), `JARVIS_TTS_THREADS`, `JARVIS_SUPERTONIC_STEPS/SPEED/SID`, `JARVIS_POCKET_VOICE`, `JARVIS_WAKE_DUMP`, `JARVIS_WAKE_DEBUG`, `KWS_THRESHOLD`, `KWS_TINY_CHUNKS`, `JARVIS_KWS_PACK` (zh-en|gigaspeech), `JARVIS_WAKE_KWS_ONLY` (skip ASR while idle), `JARVIS_WAKE_ASR_ONLY` (legacy transcript-only wake), `HEX_BIN`, `TTS_VOICE`
+`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `JARVIS_TTS` (supertonic|pocket|edge|speech|auto), `JARVIS_TTS_THREADS`, `JARVIS_SUPERTONIC_STEPS/SPEED/SID`, `JARVIS_POCKET_VOICE`, `JARVIS_WAKE_DUMP`, `JARVIS_WAKE_DEBUG`, `KWS_THRESHOLD`, `KWS_TINY_CHUNKS`, `JARVIS_KWS_PACK` (zh-en|gigaspeech), `JARVIS_WAKE_KWS_ONLY` (skip ASR while idle), `JARVIS_WAKE_ASR_ONLY` (legacy transcript-only wake), `JARVIS_WAKE_STREAMING=0` (disable streaming ASR), `HEX_BIN`, `TTS_VOICE`
 
 ## Verified working
 

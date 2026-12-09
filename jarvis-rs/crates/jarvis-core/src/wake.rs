@@ -2,16 +2,17 @@
 //!
 //! Pipeline (all sherpa-onnx / ONNX Runtime, fully local):
 //!   mic (cpal) → resample 16 kHz → streaming KeywordSpotter (zipformer
-//!   KWS, ARPAbet "hey jarvis") arms the listen window AND Silero VAD
-//!   segments speech → OfflineRecognizer (Parakeet TDT int8) transcribes
-//!   command audio (transcript "jarvis"-variant matching is the fallback
-//!   wake path) → plan() → execute → speak.
+//!   KWS, "hey jarvis") arms the listen window AND streaming zipformer ASR
+//!   emits partial text (early wake) + endpoint events (utterance done,
+//!   ~0.4 s trailing silence) AND Silero VAD segments speech (dumps only
+//!   when streaming is on; legacy path transcribes VAD segments with
+//!   Parakeet TDT int8 instead) → plan() → execute → speak.
 
 use sherpa_onnx::{
     KeywordSpotter, KeywordSpotterConfig, LinearResampler, OfflineRecognizer,
     OfflineRecognizerConfig, OfflineTransducerModelConfig, OnlineModelConfig,
-    OnlineTransducerModelConfig, SileroVadModelConfig, VadModelConfig,
-    VoiceActivityDetector,
+    OnlineRecognizer, OnlineRecognizerConfig, OnlineTransducerModelConfig,
+    SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -134,9 +135,36 @@ struct Asr {
     recognizer: OfflineRecognizer,
     vad: VoiceActivityDetector,
     kws: KeywordSpotter,
+    /// Streaming zipformer ASR — the primary transcriber in the wake loop
+    /// when present (emits partial text during speech and endpoint events
+    /// on trailing silence). `None` → legacy VAD+Parakeet path.
+    online: Option<OnlineRecognizer>,
 }
 
-fn load() -> Result<Asr, String> {
+/// Streaming ASR config for the sherpa-onnx-streaming-zipformer-en pack
+/// (int8 encoder/decoder/joiner + tokens.txt, BPE modeling handled by the
+/// pack — no modeling_unit needed for this model).
+fn online_config(dir: &PathBuf) -> Result<OnlineRecognizerConfig, String> {
+    let mut cfg = OnlineRecognizerConfig::default();
+    cfg.model_config.transducer = OnlineTransducerModelConfig {
+        encoder: Some(pick_model(dir, "encoder-").ok_or("stream encoder missing")?),
+        decoder: Some(pick_model(dir, "decoder-").ok_or("stream decoder missing")?),
+        joiner: Some(pick_model(dir, "joiner-").ok_or("stream joiner missing")?),
+    };
+    cfg.model_config.tokens = Some(f(dir, "tokens.txt"));
+    cfg.model_config.num_threads = 2;
+    cfg.model_config.provider = Some("cpu".into());
+    cfg.decoding_method = Some("greedy_search".into());
+    cfg.enable_endpoint = true;
+    // Endpoint on ~0.4 s trailing silence for normal utterances (rule2
+    // covers anything shorter than rule3); long dictation gets 0.8 s.
+    cfg.rule1_min_trailing_silence = 0.8;
+    cfg.rule2_min_trailing_silence = 0.4;
+    cfg.rule3_min_utterance_length = 20.0;
+    Ok(cfg)
+}
+
+fn load(with_online: bool) -> Result<Asr, String> {
     let models = models_dir().ok_or("models dir not found")?;
     let kws_dir = kws_pack_dir(&models)
         .ok_or("KWS model pack not found under models/")?;
@@ -184,16 +212,43 @@ fn load() -> Result<Asr, String> {
         kws_cfg.keywords_threshold);
     let kws = KeywordSpotter::create(&kws_cfg).ok_or("KWS create failed")?;
 
+    // --- Streaming ASR (zipformer-en) — emits partial text while you speak
+    // and endpoint events on trailing silence, replacing the VAD+Parakeet
+    // decode on the wake critical path. Disabled by JARVIS_WAKE_ASR_ONLY=1
+    // or JARVIS_WAKE_STREAMING=0, or when the pack is absent.
+    let want_online = with_online
+        && !std::env::var("JARVIS_WAKE_ASR_ONLY").is_ok()
+        && std::env::var("JARVIS_WAKE_STREAMING").map(|v| v != "0").unwrap_or(true);
+    let online = if want_online {
+        match find_dir(&models, "streaming-zipformer-en") {
+            Some(d) => match online_config(&d) {
+                Ok(cfg) => OnlineRecognizer::create(&cfg),
+                Err(e) => {
+                    eprintln!("[wake] streaming ASR config failed: {e}");
+                    None
+                }
+            },
+            None => {
+                eprintln!("[wake] no streaming-zipformer-en pack — VAD+Parakeet path");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    eprintln!("[wake] streaming ASR: {}", if online.is_some() { "on" } else { "off" });
+
     Ok(Asr {
         recognizer,
         vad,
         kws,
+        online,
     })
 }
 
 /// Transcribe a 16 kHz WAV file with Parakeet — diagnostic for mic quality.
 pub fn transcribe_file(path: &str) -> Result<String, String> {
-    let asr = load()?;
+    let asr = load(false)?;
     let wave = sherpa_onnx::Wave::read(path).ok_or("read wav failed")?;
     let mut samples = wave.samples().to_vec();
     if wave.sample_rate() != SAMPLE_RATE {
@@ -316,7 +371,7 @@ enum Phase {
 /// "hey jarvis" alone arms a ~10 s window for the next utterance.
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
-    let asr = load()?;
+    let asr = load(true)?;
     eprintln!("[wake] models loaded in {:.1}s", t0.elapsed().as_secs_f32());
 
     let (mic_rate, rx) = start_mic()?;
@@ -341,6 +396,8 @@ pub fn run() -> Result<(), String> {
         }
     });
     let kws_stream = asr.kws.create_stream();
+    let streaming = asr.online.is_some();
+    let online_stream = asr.online.as_ref().map(|r| r.create_stream());
     // Wake modes:
     //   default (hybrid) — KWS arms the listen window fast; transcript
     //     "jarvis"-family matches still work, but ambiguous ASR
@@ -428,6 +485,66 @@ pub fn run() -> Result<(), String> {
             }
         }
 
+        // Streaming ASR on the same 16 kHz stream: partial text lets us arm
+        // the listen window the moment "jarvis" is recognized — before the
+        // utterance even ends; endpoint events deliver completed utterances
+        // ~0.4 s after you stop talking, with no Parakeet decode on the path.
+        if let (Some(rec), Some(stream)) = (&asr.online, &online_stream) {
+            stream.accept_waveform(SAMPLE_RATE, &samples);
+            while rec.is_ready(stream) {
+                rec.decode(stream);
+                if let Some(res) = rec.get_result(stream) {
+                    let ptext = res.text.trim().to_string();
+                    // Early wake: a strong "jarvis"-family match in the
+                    // partial arms the window immediately (the command, if
+                    // any, still waits for the endpoint event).
+                    if !ptext.is_empty()
+                        && !kws_only
+                        && matches!(phase, Phase::Idle)
+                        && wake_split(&ptext).map(|(_, s)| s).unwrap_or(false)
+                    {
+                        eprintln!("[wake] streaming wake: {ptext}");
+                        last_kws_hit = Instant::now();
+                        if !acked {
+                            tts::speak_yes();
+                            acked = true;
+                        }
+                        phase = Phase::Listening {
+                            deadline: Instant::now() + Duration::from_secs(10),
+                        };
+                    }
+                }
+                if rec.is_endpoint(stream) {
+                    let text = rec
+                        .get_result(stream)
+                        .map(|r| r.text.trim().to_string())
+                        .unwrap_or_default();
+                    rec.reset(stream);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    eprintln!("[wake] endpoint: {text}");
+                    // KWS-only mode: Idle endpoints need a recent KWS hit.
+                    let skip = matches!(phase, Phase::Idle)
+                        && kws_only
+                        && !asr_only
+                        && last_kws_hit.elapsed() >= Duration::from_millis(1500);
+                    if skip {
+                        eprintln!("[wake] endpoint skipped (kws idle)");
+                    } else {
+                        handle_utterance(
+                            text,
+                            &mut phase,
+                            &mut acked,
+                            &mut last_kws_hit,
+                            &cmd_tx,
+                            asr_only,
+                        );
+                    }
+                }
+            }
+        }
+
         asr.vad.accept_waveform(&samples);
         // Drain every completed speech segment.
         while let Some(seg) = asr.vad.front() {
@@ -438,6 +555,11 @@ pub fn run() -> Result<(), String> {
                 static SEG_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SEG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let _ = write_wav16(&format!("{dir}/seg_{n:04}.wav"), &audio, SAMPLE_RATE);
+            }
+            if streaming {
+                // VAD still segments (for SEGDIR dumps) but transcription
+                // comes from the online stream's endpoint events instead.
+                continue;
             }
             // In KWS-only mode, Idle segments skip the expensive ASR decode
             // entirely — the spotter is the only wake gate. Hybrid mode still
@@ -461,53 +583,14 @@ pub fn run() -> Result<(), String> {
                 continue;
             };
             eprintln!("[wake] heard ({seg_dur:.2}s): {text}");
-            match phase {
-                Phase::Idle => {
-                    if let Some((cmd, strong)) = wake_split(&text) {
-                        // Ambiguous ASR variants ("service"/"travis"/"hijab")
-                        // only count when the KWS spotter recently fired —
-                        // otherwise TV dialogue triggers us constantly.
-                        let kws_recent = last_kws_hit.elapsed() < Duration::from_secs(8);
-                        if !strong && !kws_recent && !asr_only {
-                            eprintln!("[wake] ignored ambiguous wake variant (no kws hit)");
-                            continue;
-                        }
-                        if cmd.is_empty() {
-                            if !acked {
-                                tts::speak_yes();
-                                acked = true;
-                            }
-                            phase = Phase::Listening {
-                                deadline: Instant::now() + Duration::from_secs(10),
-                            };
-                        } else {
-                            let _ = cmd_tx.send(cmd);
-                            acked = false;
-                        }
-                    }
-                }
-                Phase::Listening { deadline } => {
-                    // A repeated wake word just re-arms the window.
-                    if let Some((cmd, _)) = wake_split(&text) {
-                        if cmd.is_empty() {
-                            if !acked {
-                                tts::speak_yes();
-                                acked = true;
-                            }
-                            phase = Phase::Listening {
-                                deadline: Instant::now() + Duration::from_secs(10),
-                            };
-                            continue;
-                        }
-                        let _ = cmd_tx.send(cmd);
-                    } else {
-                        let _ = cmd_tx.send(text);
-                    }
-                    phase = Phase::Idle;
-                    acked = false;
-                    let _ = deadline;
-                }
-            }
+            handle_utterance(
+                text,
+                &mut phase,
+                &mut acked,
+                &mut last_kws_hit,
+                &cmd_tx,
+                asr_only,
+            );
         }
         // Listening timeout while audio still flows.
         if let Phase::Listening { deadline } = phase {
@@ -515,6 +598,65 @@ pub fn run() -> Result<(), String> {
                 eprintln!("[wake] command timeout — re-arming");
                 phase = Phase::Idle;
             }
+        }
+    }
+}
+
+/// Route one completed utterance (VAD+Parakeet transcript or streaming
+/// endpoint text) through the wake/command phase machine.
+#[allow(clippy::too_many_arguments)]
+fn handle_utterance(
+    text: String,
+    phase: &mut Phase,
+    acked: &mut bool,
+    last_kws_hit: &mut Instant,
+    cmd_tx: &mpsc::Sender<String>,
+    asr_only: bool,
+) {
+    match *phase {
+        Phase::Idle => {
+            if let Some((cmd, strong)) = wake_split(&text) {
+                // Ambiguous ASR variants ("service"/"travis"/"hijab")
+                // only count when the KWS spotter recently fired —
+                // otherwise TV dialogue triggers us constantly.
+                let kws_recent = last_kws_hit.elapsed() < Duration::from_secs(8);
+                if !strong && !kws_recent && !asr_only {
+                    eprintln!("[wake] ignored ambiguous wake variant (no kws hit)");
+                    return;
+                }
+                if cmd.is_empty() {
+                    if !*acked {
+                        tts::speak_yes();
+                        *acked = true;
+                    }
+                    *phase = Phase::Listening {
+                        deadline: Instant::now() + Duration::from_secs(10),
+                    };
+                } else {
+                    let _ = cmd_tx.send(cmd);
+                    *acked = false;
+                }
+            }
+        }
+        Phase::Listening { .. } => {
+            // A repeated wake word just re-arms the window.
+            if let Some((cmd, _)) = wake_split(&text) {
+                if cmd.is_empty() {
+                    if !*acked {
+                        tts::speak_yes();
+                        *acked = true;
+                    }
+                    *phase = Phase::Listening {
+                        deadline: Instant::now() + Duration::from_secs(10),
+                    };
+                    return;
+                }
+                let _ = cmd_tx.send(cmd);
+            } else {
+                let _ = cmd_tx.send(text);
+            }
+            *phase = Phase::Idle;
+            *acked = false;
         }
     }
 }
