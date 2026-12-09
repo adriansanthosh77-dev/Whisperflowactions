@@ -90,13 +90,23 @@ pub(crate) fn normalize(raw: &str) -> String {
     if let Some(rest) = t.strip_suffix(" please") {
         t = rest.trim_end().to_string();
     }
+    // Wake words can appear mid-utterance when the listener hands us a whole
+    // segment ("then hey jarvis, open youtube …") — strip them anywhere.
+    for w in ["hey jarvis", "ok jarvis", "okay jarvis", "hi jarvis", "yo jarvis",
+              "hey javis", "ok javis", "okay javis", "hi javis", "hey jarviz",
+              "ok jarviz", "hey jervis", "jarvis please"] {
+        if t.contains(w) {
+            t = t.replace(w, " ");
+        }
+    }
+    t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut t = t.trim().to_string();
     const FILLERS: &[&str] = &[
         "can you ", "could you ", "would you ", "will you ", "wont you ",
         "please ", "hey ", "okay ", "ok ", "hi ", "hello ",
         "jarvis ", "javis ", "javes ", "jilis ", "jarviz ", "jervis ", "service ",
         "i want you to ", "i need you to ", "i'd like you to ",
-        "tell me ", "go ahead and ", "just ", "now ",
+        "tell me ", "go ahead and ", "just ", "now ", "then ", "so ",
     ];
     loop {
         let mut hit = false;
@@ -109,6 +119,9 @@ pub(crate) fn normalize(raw: &str) -> String {
         }
         if !hit { break; }
     }
+    // Leading punctuation left behind by stripped fillers/wake words
+    // ("then , open youtube" → "open youtube").
+    let t = t.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string();
     t
 }
 

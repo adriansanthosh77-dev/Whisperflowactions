@@ -86,12 +86,17 @@ impl PcExecutor {
                 if let Some(url) = op.get_str("url") {
                     if !url.is_empty() {
                         let u = if url.starts_with("http") { url } else { format!("https://{url}") };
-                        return Ok(json!({"ok": true, "message": format!("Opened {u} in default browser.")}));
+                        return Ok(nat.launch_app(&u));
                     }
                 }
                 let app = op.get_str("app").unwrap_or_else(|| op.target.clone());
                 if app.is_empty() {
                     return Ok(json!({"ok": false, "error": {"message": "no app specified"}}));
+                }
+                // LLM/intent tiers emit bare site names ("youtube") — `start`
+                // can't resolve those, so map known sites to their URL.
+                if let Some(u) = site_url(&app) {
+                    return Ok(nat.launch_app(&u));
                 }
                 nat.launch_app(&app)
             }
@@ -413,6 +418,46 @@ fn ps_window(what: &str) -> Value {
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect() }
+}
+
+/// Bare site names → URL, for `launch_app` ops that arrive without a `url`
+/// field (LLM/intent tiers emit `app: "youtube"`, which `start` can't resolve).
+fn site_url(name: &str) -> Option<String> {
+    let n = name.trim().to_lowercase();
+    let n = n.strip_prefix("the ").unwrap_or(&n);
+    let url = match n {
+        "youtube" | "you tube" => "https://youtube.com",
+        "google" => "https://google.com",
+        "gmail" | "google mail" => "https://mail.google.com",
+        "maps" | "google maps" => "https://maps.google.com",
+        "netflix" => "https://netflix.com",
+        "twitch" => "https://twitch.tv",
+        "reddit" => "https://reddit.com",
+        "twitter" | "x" => "https://x.com",
+        "facebook" => "https://facebook.com",
+        "instagram" => "https://instagram.com",
+        "linkedin" => "https://linkedin.com",
+        "wikipedia" => "https://wikipedia.org",
+        "github" => "https://github.com",
+        "amazon" => "https://amazon.com",
+        "ebay" => "https://ebay.com",
+        "walmart" => "https://walmart.com",
+        "yahoo" => "https://yahoo.com",
+        "bing" => "https://bing.com",
+        "duckduckgo" => "https://duckduckgo.com",
+        "medium" => "https://medium.com",
+        "quora" => "https://quora.com",
+        "pinterest" => "https://pinterest.com",
+        "stackoverflow" => "https://stackoverflow.com",
+        "chatgpt" | "chat gpt" => "https://chat.openai.com",
+        "claude" => "https://claude.ai",
+        "canva" => "https://canva.com",
+        "tiktok" => "https://tiktok.com",
+        "whatsapp web" => "https://web.whatsapp.com",
+        "telegram web" | "web telegram" => "https://web.telegram.org",
+        _ => return None,
+    };
+    Some(url.to_string())
 }
 
 fn adjust_brightness(delta: i64) -> Value {
