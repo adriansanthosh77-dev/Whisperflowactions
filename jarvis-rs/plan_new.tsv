@@ -1,0 +1,701 @@
+minimize window	fast	minimize_window
+minimize	fast	minimize_window
+minimize this window	intent	minimize_window
+minimize the window	intent	minimize_window
+maximize window	fast	maximize_window
+maximize	fast	maximize_window
+close window	fast	close_window
+close this window	intent	close_window
+close the window	intent	close_window
+shut this window	intent	close_window
+dismiss this window	intent	close_window
+switch window	fast	switch_window
+switch app	fast	switch_window
+switch to window	fast	switch_window
+alt tab	fast	switch_window
+switch to chrome	fast	switch_window
+snap left	fast	snap_left
+snap right	fast	snap_right
+snap window left	fast	snap_left
+fullscreen	fast	fullscreen
+full screen	fast	fullscreen
+exit fullscreen	intent	fullscreen
+new tab	fast	new_tab
+open new tab	fast	new_tab
+open a tab	fast	new_tab
+open tab	fast	new_tab
+create tab	fast	new_tab
+new tab please	fast	new_tab
+close tab	fast	close_tab
+close this tab	fast	close_tab
+close the tab	fast	close_tab
+kill this tab	fast	close_tab
+shut this tab	fast	close_tab
+next tab	fast	next_tab
+previous tab	fast	prev_tab
+prev tab	intent	prev_tab
+switch to tab 3	fast	web_tab
+go to tab 2	fast	web_tab
+reopen closed tab	intent	reopen_closed_tab
+reopen tab	fast	reopen_closed_tab
+undo close tab	fast	reopen_closed_tab
+bring back closed tab	intent	reopen_closed_tab
+duplicate tab	fast	duplicate_tab
+duplicate this tab	intent	duplicate_tab
+scroll down	fast	scroll_down
+scroll down the page	fast	scroll_down
+scroll up	fast	scroll_up
+scroll to bottom	fast	go_to_bottom
+scroll to top	fast	go_to_top
+go to top	fast	go_to_top
+top of page	fast	go_to_top
+home	fast	go_to_top
+go to bottom	fast	go_to_bottom
+bottom of page	fast	go_to_bottom
+end	fast	go_to_bottom
+page down	fast	page_down
+page up	fast	page_up
+reload	fast	reload
+refresh page	fast	reload
+reload the page	fast	reload
+refresh	fast	reload
+hard reload	fast	hard_reload
+force reload	fast	hard_reload
+go back	fast	browser_back
+browser back	fast	browser_back
+go forward	fast	browser_forward
+browser forward	fast	browser_forward
+focus address bar	fast	focus_address_bar
+address bar	fast	focus_address_bar
+zoom in	fast	zoom_in
+make text bigger	fast	zoom_in
+zoom out	fast	zoom_out
+make text smaller	fast	zoom_out
+reset zoom	fast	zoom_reset
+normal zoom	fast	zoom_reset
+find on page	fast	find_on_page
+search this page	fast	find_on_page
+find something on this page	fast	find_on_page
+copy url	fast	copy_current_url
+copy link	fast	copy_current_url
+copy current url	intent	copy_current_url
+inspect element	fast	inspect_element
+dev tools	fast	open_console
+open console	fast	open_console
+show console	fast	open_console
+history	fast	show_history
+show history	intent	show_history
+bookmarks	fast	show_bookmarks
+show bookmarks	intent	show_bookmarks
+downloads	fast	show_downloads
+show downloads	fast	open_downloads
+incognito	fast	open_incognito
+private window	fast	open_incognito
+open incognito window	fast	open_incognito
+bold	fast	text_bold
+make this bold	fast	text_bold
+italic	fast	text_italic
+underline	fast	text_underline
+strikethrough	fast	text_strikethrough
+highlight text	fast	text_highlight
+bullet list	fast	insert_bullet_list
+bulleted list	fast	insert_bullet_list
+numbered list	fast	insert_numbered_list
+ordered list	fast	insert_numbered_list
+indent	fast	indent
+tab in	fast	indent
+outdent	fast	outdent
+shift tab	fast	outdent
+dedent	fast	outdent
+undo	fast	undo
+undo that	intent	undo
+redo	fast	redo
+do that again	fast	redo
+select all	fast	select_all
+select everything	intent	select_all
+copy	fast	copy
+copy that	fast	copy
+cut	fast	cut
+cut that	fast	cut
+paste	fast	paste
+paste that	fast	paste
+paste it here	intent	paste
+save	fast	save_file
+save file	fast	save_file
+save this	fast	save_file
+save my work	intent	save_file
+volume up	fast	volume_up
+turn volume up	fast	volume_up
+louder	fast	volume_up
+make it louder	fast	volume_up
+increase volume	fast	volume_up
+volume down	fast	volume_down
+turn volume down	fast	volume_down
+quieter	fast	volume_down
+make it quieter	fast	volume_down
+decrease volume	fast	volume_down
+mute	fast	mute
+mute sound	intent	volume_mute
+mute sounds	fast	volume_mute
+turn off sound	fast	volume_mute
+turn sound off	fast	volume_mute
+stop sounds	fast	volume_mute
+unmute	fast	unmute
+turn sound back on	intent	unmute
+play	fast	media_play_pause
+pause	fast	media_play_pause
+play pause	fast	media_play_pause
+pause the music	fast	media_play_pause
+resume music	fast	media_play_pause
+next track	fast	media_next
+next song	fast	media_next
+skip this song	fast	media_next
+skip track	fast	media_next
+previous track	fast	media_previous
+previous song	fast	media_previous
+go back a song	intent	media_previous
+lock pc	fast	lock_pc
+lock my pc	fast	lock_pc
+lock computer	fast	lock_pc
+lock screen	fast	lock_pc
+lock the computer	intent	lock_pc
+open task manager	fast	open_task_manager
+task manager	fast	open_task_manager
+empty recycle bin	fast	empty_recycle_bin
+empty trash	fast	empty_recycle_bin
+empty the recycle bin	intent	empty_recycle_bin
+toggle night light	fast	toggle_night_light
+night light	fast	toggle_night_light
+turn on night light	intent	toggle_night_light
+focus assist	fast	toggle_focus_assist
+focus mode	fast	toggle_focus_assist
+do not disturb	fast	toggle_focus_assist
+open settings	fast	open_settings
+settings	fast	open_settings
+system settings	intent	open_settings
+display settings	fast	launch_app
+wifi settings	fast	launch_app
+bluetooth settings	fast	launch_app
+control panel	fast	open_settings
+device manager	fast	launch_app
+registry editor	fast	launch_app
+disk cleanup	fast	launch_app
+resource monitor	fast	launch_app
+system properties	fast	launch_app
+clipboard history	fast	hotkey
+show clipboard	fast	hotkey
+magnifier	fast	launch_app
+narrator	fast	launch_app
+onscreen keyboard	fast	launch_app
+snipping tool	fast	launch_app
+sound mixer	fast	launch_app
+projector	fast	launch_app
+connect display	fast	launch_app
+break reminder	llm	break_timer
+take a break	fast	break_timer
+remind me to take a break	intent	break_timer
+open desktop	fast	open_desktop
+show desktop	fast	open_desktop
+desktop	fast	open_desktop
+open downloads	fast	open_downloads
+open documents	fast	open_documents
+open pictures	fast	open_pictures
+open videos	fast	open_videos
+open music	fast	open_music
+open recent	fast	open_recent
+recent files	fast	open_recent
+recent documents	fast	open_recent
+what time is it	fast	get_current_time
+what's the time	fast	get_current_time
+what time	fast	get_current_time
+the time	fast	get_current_time
+current time	fast	get_current_time
+got the time	intent	get_current_time
+what's the current time	intent	get_current_time
+what date is it	fast	get_current_date
+what's the date	fast	get_current_date
+what day is it	fast	get_current_date
+today's date	intent	get_current_date
+who am i	fast	get_current_user
+my username	fast	get_current_user
+my name	fast	get_current_user
+current user	fast	get_current_user
+who is logged in	fast	get_current_user
+what's my ip	fast	get_ip_address
+what is my ip	fast	get_ip_address
+my ip	fast	get_ip_address
+ip address	fast	get_ip_address
+screen resolution	fast	get_screen_resolution
+what's my resolution	intent	get_screen_resolution
+display resolution	intent	get_screen_resolution
+battery status	fast	get_battery_status
+check battery	fast	get_battery_status
+battery level	fast	get_battery_status
+how's my battery	fast	get_battery_status
+how much battery	fast	get_battery_status
+system health	fast	get_system_health
+pc health	fast	get_system_health
+how's my pc	fast	get_system_health
+how is the pc	fast	get_system_health
+cpu usage	fast	get_system_health
+system status	fast	chat
+find my resume	fast	find_file
+find my taxes	fast	find_file
+find my homework folder	fast	find_file
+open my resume file	fast	open_file
+open the report document	fast	open_file
+open downloads folder	fast	open_downloads
+find folder called projects	fast	find_file
+search for my cv file	fast	find_file
+delete my downloads junk.txt	fast	delete
+remove test file	fast	delete
+delete that file	fast	delete
+kill notepad	fast	kill
+kill chrome	fast	kill
+kill task manager	fast	kill
+taskkill spotify	fast	kill
+rename this to report final	fast	rename_file
+rename it to new name	fast	rename_file
+name this file taxes2026	fast	rename_file
+rename folder to archive	fast	rename_file
+take a screenshot	fast	screenshot
+screenshot	fast	screenshot
+capture the screen	intent	screenshot
+take screenshot	fast	screenshot
+grab a screenshot	fast	screenshot
+screen capture	intent	screenshot
+take a screen shot	intent	screenshot
+open notepad	fast	launch_app
+launch notepad	fast	launch_app
+start notepad	fast	launch_app
+run notepad	fast	launch_app
+open calculator	fast	launch_app
+launch calculator	fast	launch_app
+open paint	fast	launch_app
+fire up paint	fast	launch_app
+boot up notepad	fast	launch_app
+fire up spotify	fast	launch_app
+pull up spotify	fast	launch_app
+spin up discord	fast	launch_app
+open chrome	fast	launch_app
+launch chrome	fast	launch_app
+open vscode	fast	launch_app
+open visual studio code	fast	launch_app
+open word	fast	launch_app
+open excel	fast	launch_app
+open powerpoint	fast	launch_app
+open outlook	fast	launch_app
+open teams	fast	launch_app
+open zoom	fast	launch_app
+open obs	fast	launch_app
+open steam	fast	launch_app
+open firefox	fast	launch_app
+notepad	fast	launch_app
+chrome	fast	launch_app
+spotify	fast	launch_app
+calculator	fast	launch_app
+task manager	fast	open_task_manager
+open cmd	fast	launch_app
+open powershell	fast	launch_app
+open terminal	fast	launch_app
+open windows terminal	fast	launch_app
+open explorer	fast	launch_app
+open file explorer	fast	launch_app
+open youtube	fast	launch_app
+open google	fast	launch_app
+open gmail	fast	launch_app
+open netflix	fast	launch_app
+open github	fast	launch_app
+open reddit	fast	launch_app
+open twitter	fast	launch_app
+open maps	fast	launch_app
+open drive	fast	launch_app
+go to youtube.com	fast	launch_app
+take me to github.com	intent	launch_app
+visit google.com	intent	launch_app
+open https://example.com	fast	launch_app
+browse to stackoverflow.com	intent	launch_app
+search the web for pizza	fast	web_task
+search online for pizza recipes	fast	web_task
+look up pizza near me	fast	web_task
+google pizza	fast	web_task
+search for cat videos	fast	web_task
+find pizza restaurants	fast	web_task
+search youtube for lofi beats	fast	web_task
+search for rust tutorials on youtube	fast	web_task
+youtube search for funny cats	fast	web_task
+go to google and search for weather	fast	web_task
+search for laptops on amazon	fast	web_task
+look up flights to paris	fast	web_task
+what's the weather	fast	web_task
+weather today	fast	web_task
+click the search button	fast	web_click
+click login	fast	web_click
+click on the submit button	fast	web_click
+press the enter button	fast	web_click
+type hello world in the search box	fast	web_type
+type my email in the email field	fast	web_type
+fill the form with test data	fast	web_fill
+fill username with admin	fast	web_fill
+evaluate document.title	fast	web_eval
+scroll down the page	fast	scroll_down
+scroll up the page	fast	scroll_up
+scroll to top	fast	go_to_top
+scroll to bottom	fast	go_to_bottom
+read the page	fast	web_extract
+what's on the page	fast	web_read
+read this page	fast	web_extract
+click the first result	fast	web_task
+press enter	fast	press
+press escape	fast	press
+press tab	fast	press
+hit enter	fast	press
+start dictation	fast	hex_dictation
+stop dictation	fast	hex_dictation
+toggle dictation	fast	hex_dictation
+hex status	fast	hex_status
+show my meetings	fast	hex_meetings
+list my meetings	fast	hex_meetings
+search my meetings for standup	fast	hex_meetings
+hex dictation start	fast	hex_dictation
+transcribe this file	fast	reach_transcribe
+video info for this url	fast	reach_video_info
+get subtitles for this video	fast	reach_subtitles
+read this url	fast	web_read
+bili search rust	fast	reach_bili_search
+remind me in 5 minutes to stretch	fast	reminder
+remind me in 30 seconds to check the oven	fast	reminder
+remind me in 2 hours to call mom	fast	reminder
+remind me in 1 hour to drink water	fast	reminder
+tell me a joke	intent	chat_reflex
+tell me a story	llm	chat
+what's the meaning of life	llm	web_extract
+who are you	fast	chat
+introduce yourself	fast	chat
+good morning	fast	chat
+hello jarvis	intent	chat_reflex
+thank you	fast	chat
+draft a reply saying sounds good	fast	chat_reflex
+write an email to my boss	fast	chat_reflex
+correct this sentence	fast	chat_reflex
+please open notepad	fast	launch_app
+hey jarvis open notepad	fast	launch_app
+jarvis close youtube	fast	desktop_press
+close youtube	fast	desktop_press
+close spotify	fast	desktop_press
+in chrome click the menu	fast	desktop_click
+in notepad type hello there	fast	desktop_type
+desktop status	fast	desktop_status
+what did I do yesterday	fast	search_memory
+search my memory for pizza	fast	search_memory
+what do you remember about me	fast	search_memory
+install vscode	fast	install
+run command format c:	fast	shell
+wait 5 seconds	fast	wait
+wait two seconds	intent	wait
+say hello world	llm	chat
+help	llm	chat
+status	fast	reach_status
+do something random	llm	chat
+click the sign in button on the page	fast	web_click
+click login on this page	fast	web_click
+press the submit button on the page	fast	web_click
+type hello in the search box on the page	fast	web_type
+fill the email field with test@example.com on the form	fast	web_fill
+search for cats on the page	fast	web_task
+scroll down on the page	intent	scroll_down
+scroll up on the page	intent	scroll_up
+press enter on the page	fast	web_keys
+press escape on the page	fast	web_keys
+press tab on the page	fast	web_keys
+read the article	fast	web_extract
+summarize the page	llm	web_extract
+extract the text from this page	fast	web_extract
+run javascript alert(1)	fast	web_eval
+evaluate document.title	fast	web_eval
+what is the browser status	fast	web_status
+list my tabs	fast	web_tab
+show open tabs	fast	web_tab
+new tab with google.com	fast	web_tab
+close tab 3	fast	web_task
+switch to tab abc123	fast	web_tab
+record this	intent	hex_meetings
+start recording	fast	web_task
+teach mode	llm	chat
+watch me	llm	chat
+save as my workflow	intent	save_file
+that's it	llm	desktop_press
+done recording	intent	hex_meetings
+draft a message to john saying hi	fast	chat_reflex
+send a message to mom saying call me	llm	chat
+write an email to boss saying done	fast	chat_reflex
+draft an email to sarah about the meeting	fast	chat_reflex
+send a whatsapp to dad	llm	chat
+what's on my screen	llm	desktop_press
+describe the screen	intent	screenshot
+what do you see	llm	desktop_press
+look at my screen	intent	open_desktop
+what's on the desktop right now	intent	show_desktop
+list running apps	fast	desktop_list_apps
+what apps are open	fast	desktop_list_apps
+show me my windows	fast	desktop_list_apps
+list open applications	fast	desktop_list_apps
+open a new window	fast	desktop_press
+new window	fast	desktop_press
+new window in chrome	fast	desktop_press
+create a new window	fast	desktop_press
+close the window	intent	close_window
+close this window	intent	close_window
+close chrome window	fast	desktop_press
+close the browser window	intent	close_window
+minimize this window	intent	minimize_window
+maximize this window	intent	maximize_window
+restore this window	fast	maximize_window
+snap this window left	fast	snap_left
+snap this window right	fast	snap_right
+move window to left half	fast	snap_left
+dictate hello world	fast	type
+just type hello there	fast	type
+enter this text please	fast	type
+type out a shopping list	fast	type
+say this exactly as written	llm	chat
+what's the weather	fast	web_task
+what is the weather today	fast	web_task
+weather in paris	fast	web_task
+weather in new york	fast	web_task
+will it rain today	fast	web_task
+is it going to snow tomorrow	fast	web_task
+do I need a coat today	fast	web_task
+what's the forecast for the weekend	fast	web_task
+how hot is it outside	intent	web_task
+temperature outside	fast	web_task
+will it rain this weekend	fast	web_task
+what's the weather like	fast	web_task
+check the weather	fast	web_task
+what's the news	fast	web_task
+read the news	fast	web_task
+latest headlines	llm	web_task
+what happened today	intent	web_task
+who won the game last night	fast	web_task
+latest scores	llm	web_task
+stock price of apple	fast	web_task
+bitcoin price	fast	web_task
+how's the traffic	fast	web_task
+traffic to work	fast	web_task
+directions to the airport	fast	web_task
+how do I get to the station	fast	web_task
+navigate home	fast	web_task
+best route to downtown	fast	web_task
+find cheap flights to paris	fast	web_task
+book a hotel in london	fast	web_task
+flights to tokyo	intent	web_task
+order a pizza	fast	web_task
+order food	fast	web_task
+order takeout	fast	web_task
+buy milk on amazon	fast	web_task
+add eggs to my cart	fast	web_task
+track my order	fast	web_task
+where is my package	fast	web_task
+find a gift for mom	fast	web_task
+best laptops under 1000	intent	web_task
+play some jazz	llm	chat
+play music	fast	media_play_pause
+shuffle my music	intent	open_music
+play the beatles	intent	media_play
+play lofi beats	llm	chat
+what song is this	intent	media_previous
+who sings this song	llm	chat
+add this song to my playlist	intent	media_play_pause
+play my workout playlist	llm	chat
+next track	fast	media_next
+previous song	fast	media_previous
+pause the music	fast	media_play_pause
+resume music	fast	media_play_pause
+turn the music down	fast	volume_down
+turn the music up	fast	volume_up
+set a timer for 5 minutes	llm	timer
+set a timer	llm	timer
+alarm for 7am	llm	chat
+set an alarm for 6	llm	chat
+wake me up at 6	llm	chat
+snooze	llm	snooze
+stopwatch	llm	chat
+start the stopwatch	fast	web_task
+what time is it in london	intent	get_current_time
+what's the time in tokyo	intent	web_task
+is it the weekend	intent	web_task
+call mom	llm	chat
+phone john	llm	chat
+call 911	llm	chat
+send a text to sarah	llm	chat
+text dad that i'll be late	llm	chat
+check my email	llm	chat
+read my emails	llm	chat
+unread emails	llm	desktop_press
+what's on my calendar	llm	chat
+schedule a meeting	intent	hex_meetings
+add an event for friday	llm	chat
+when is my next meeting	llm	web_extract
+set the thermostat to 72	llm	temperature_set
+turn on the lights	intent	toggle_night_light
+turn off the bedroom light	intent	brightness_down
+dim the lights	intent	brightness_down
+lock the front door	llm	lock_pc
+how many ounces in a cup	llm	chat
+what's 15% of 80	llm	web_extract
+how much is 100 dollars in euros	intent	web_task
+convert 5 miles to kilometers	llm	chat
+how do you say hello in spanish	llm	chat
+translate hello to french	llm	chat
+what does serendipity mean	llm	chat
+define blockchain	llm	chat
+who is the president	llm	chat
+what's the capital of france	llm	web_extract
+how tall is mount everest	llm	web_extract
+when is christmas	llm	chat
+what day is christmas	intent	get_current_date
+how many days until new year	llm	chat
+who won the world cup	llm	chat
+what's the meaning of life	llm	web_extract
+recommend a movie	fast	web_task
+suggest a restaurant near me	fast	web_task
+what should I watch tonight	fast	web_task
+give me a book recommendation	fast	web_task
+recommend a song	fast	web_task
+tell me a joke	intent	chat_reflex
+make up a story	llm	chat
+tell me something interesting	llm	chat
+remind me in 10 minutes to check the oven	fast	reminder
+remind me in 2 hours to leave	fast	reminder
+remind me in 30 seconds to breathe	fast	reminder
+remind me in 1 hour to take out the trash	fast	reminder
+set a reminder for tomorrow	llm	chat
+remind me every day at 9	llm	chat
+open notepad and type hello world	intent	launch_app
+open chrome and go to gmail	llm	launch_app
+search youtube for lofi and play the first video	fast	web_task
+turn up the volume and play music	intent	volume_up
+set a reminder and play some music	intent	media_play
+close all windows	intent	close_window
+open 3 tabs	fast	new_tab|new_tab|new_tab
+what's the weather and should I bring a jacket	llm	chat
+find my resume and email it to john	fast	find_file
+open downloads and sort the files	intent	show_downloads
+open spotify and play some jazz	intent	launch_app
+copy this and paste it into notepad	intent	paste
+screenshot this and save it to desktop	intent	screenshot
+take a screenshot and describe it	intent	screenshot
+open the calculator and multiply 12 by 8	intent	launch_app
+write a to-do list in notepad	fast	chat_reflex
+what's on my clipboard	llm	chat
+copy that	fast	copy
+copy everything	intent	copy
+paste it here	intent	paste
+clear the clipboard	intent	show_desktop
+create a new folder	llm	launch_app
+new folder	intent	open_documents
+make a folder called projects	llm	chat
+list files in downloads	intent	show_downloads
+show my pictures folder	fast	open_pictures
+open my documents folder	fast	open_documents
+show downloads folder	fast	open_downloads
+what's in my downloads	intent	show_downloads
+show desktop folder	fast	open_desktop
+open recent files	fast	open_recent
+open pictures	fast	open_pictures
+open videos	fast	open_videos
+open music folder	fast	open_music
+close all tabs	fast	web_task
+close every tab	fast	web_task
+duplicate this tab	intent	duplicate_tab
+mute this tab	intent	volume_mute
+pin this tab	intent	next_tab
+bookmark this page	intent	show_bookmarks
+save this page	intent	save_file
+print this page	llm	chat
+share this page	intent	browser_forward
+open link in new tab	fast	web_task
+view page source	llm	chat
+hard refresh the page	fast	hard_reload
+force reload	fast	hard_reload
+stop loading	fast	press
+increase font size	intent	zoom_in
+decrease font size	intent	zoom_out
+change the font	llm	font
+word count	llm	chat
+find and replace	fast	web_task
+copy formatting	intent	copy
+paste as plain text	intent	paste
+strike through this	fast	text_strikethrough
+highlight this text	fast	text_highlight
+subscript	llm	chat
+superscript	llm	chat
+align left	llm	chat
+align center	llm	chat
+add a comment	llm	chat
+spell check	llm	chat
+restart the computer	intent	reload
+shutdown the pc	intent	lock_pc
+restart explorer	llm	restart
+open startup folder	fast	open_file
+check disk space	fast	get_system_health
+cpu temperature	fast	get_system_health
+gpu usage	fast	get_system_health
+wifi status	llm	web_task
+is my battery charging	intent	get_battery_status
+bluetooth status	llm	chat
+airplane mode	llm	system
+dark mode	intent	toggle_night_light
+focus mode	fast	toggle_focus_assist
+night light	fast	toggle_night_light
+quiet hours	fast	toggle_focus_assist
+break time	intent	break_timer
+start a break	fast	break_timer
+take a break	fast	break_timer
+lock my computer	intent	lock_pc
+sleep the computer	llm	sleep
+hibernate	llm	hibernate
+sign out	llm	chat
+switch user	fast	switch_window
+change wallpaper	llm	set wallpaper
+open control panel	fast	open_settings
+launch spotify	fast	launch_app
+start discord	fast	launch_app
+fire up vscode	fast	launch_app
+boot up notepad	fast	launch_app
+pull up excel	fast	launch_app
+firefox please	fast	launch_app
+open visual studio code	fast	launch_app
+launch windows terminal	fast	launch_app
+open command prompt	fast	launch_app
+start powershell	fast	launch_app
+open the microsoft store	fast	web_task
+open camera	fast	web_task
+open photos app	fast	open_pictures
+open sound settings	fast	launch_app
+open device manager	fast	web_task
+open registry editor	fast	web_task
+what time is it	fast	get_current_time
+what's the time	fast	get_current_time
+tell me the time	fast	get_current_time
+current time	fast	get_current_time
+what day is it	fast	get_current_date
+what's today's date	intent	get_current_date
+tell me the date	intent	get_current_date
+what year is it	intent	get_current_date
+how long until midnight	llm	chat
+computer status	fast	get_system_health
+desktop status	fast	desktop_status
+system status	fast	chat
+how is my pc doing	intent	get_system_health
+check my battery	intent	get_battery_status
+battery percentage	intent	get_battery_status
+who am i logged in as	intent	get_current_user
+my ip address	intent	get_ip_address
+screen resolution	fast	get_screen_resolution
+empty the recycle bin	intent	empty_recycle_bin
+clear the recycle bin	intent	empty_recycle_bin
+open task manager	fast	open_task_manager
+start task manager	fast	open_task_manager
+open settings	fast	open_settings
+open display settings	fast	launch_app

@@ -173,6 +173,24 @@ pub fn build_op(id: &str, raw: &str, score: f64) -> Option<Op> {
         }
         "press_enter" => key_op("enter", raw, score),
         "press_escape" => key_op("escape", raw, score),
+        "type_text" => build_trailing("type", "text", &t, raw, score,
+            r"(?i)^(?:type|write|dictate|spell(?:\s+out)?)\s+(.+)$", ""),
+        "open_file_arg" => build_trailing("open_file", "path", &t, raw, score,
+            r"(?i)^(?:open|launch|pull\s+up|show|bring\s+up|view)\s+(?:the\s+|my\s+|a\s+|an\s+|that\s+)?(.+?)(?:\s+(?:file|document|folder|please))?$", "safe"),
+        "find_file_arg" => build_trailing("find_file", "query", &t, raw, score,
+            r"(?i)^(?:find|locate|where\s+is|look\s+for|search\s+for)\s+(?:my\s+|the\s+)?(.+?)(?:\s+(?:file|document|folder|please))?$", "safe"),
+        "delete_arg" => build_trailing("delete", "path", &t, raw, score,
+            r"(?i)^(?:delete|erase|remove|get\s+rid\s+of)\s+(?:the\s+|my\s+|that\s+)?(.+?)(?:\s+(?:file|document|please))?$", "confirm"),
+        "kill_arg" => build_trailing("kill", "process", &t, raw, score,
+            r"(?i)^(?:kill|end|terminate|stop)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:process|app|please))?$", "confirm"),
+        "wait_seconds" => build_wait(&t, raw, score),
+        "new_window" => {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "hotkey".into());
+            d.insert("keys".into(), serde_json::json!(["ctrl", "n"]));
+            d.insert("safety_level".into(), "safe".into());
+            op_with("hotkey", d, raw, score)
+        }
         "chat" => {
             let mut d = OpData::new();
             d.insert("operation".into(), "chat_reflex".into());
@@ -182,6 +200,56 @@ pub fn build_op(id: &str, raw: &str, score: f64) -> Option<Op> {
         // ── zero-arg ops: id IS the operation name ──
         _ => Some(simple_op(id, raw, score)),
     }
+}
+
+/// Parameterized intent: strip the leading verb phrase, emit `op_name`
+/// with the remainder as `field`.
+fn build_trailing(
+    op_name: &str,
+    field: &str,
+    t: &str,
+    raw: &str,
+    score: f64,
+    pat: &str,
+    safety: &str,
+) -> Option<Op> {
+    let re = regex::Regex::new(pat).ok()?;
+    let arg = re.captures(t)?.get(1)?.as_str().trim().to_string();
+    if arg.is_empty() {
+        return None;
+    }
+    let mut d = OpData::new();
+    d.insert("operation".into(), op_name.into());
+    d.insert(field.into(), arg.into());
+    if !safety.is_empty() {
+        d.insert("safety_level".into(), safety.into());
+    }
+    op_with(op_name, d, raw, score)
+}
+
+fn num_word(w: &str) -> Option<f64> {
+    Some(match w {
+        "one" => 1.0, "two" => 2.0, "three" => 3.0, "four" => 4.0, "five" => 5.0,
+        "six" => 6.0, "seven" => 7.0, "eight" => 8.0, "nine" => 9.0, "ten" => 10.0,
+        _ => return None,
+    })
+}
+
+/// "wait 5 seconds" / "pause for three seconds" → wait op.
+fn build_wait(t: &str, raw: &str, score: f64) -> Option<Op> {
+    let re = regex::Regex::new(
+        r"(?i)^(?:wait|pause|hold\s+on|give\s+me)\s+(?:for\s+)?(\w+)\s*(?:seconds?|secs?)\b",
+    )
+    .ok()?;
+    let w = re.captures(t)?.get(1)?.as_str();
+    let n: f64 = w.parse().ok().or_else(|| num_word(&w.to_lowercase()))?;
+    if !(0.5..=60.0).contains(&n) {
+        return None;
+    }
+    let mut d = OpData::new();
+    d.insert("operation".into(), "wait".into());
+    d.insert("seconds".into(), n.into());
+    op_with("wait", d, raw, score)
 }
 
 fn key_op(key: &str, raw: &str, score: f64) -> Option<Op> {

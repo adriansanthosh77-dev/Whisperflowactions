@@ -38,7 +38,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
     → "Yes?" = cached WAV through persistent rodio stream (~10ms)
   → command text → plan() cascade:
       Tier 0 fast_plan regex (~1ms, ~120 ops)
-      Tier 1 intent::match_intent — fastembed all-MiniLM-L6-v2 cosine vs intents.json (~55 intents)
+      Tier 1 intent::match_intent — fastembed all-MiniLM-L6-v2 cosine vs intents.json (103 intents / ~800 exemplar vectors)
       Tier 2 llm::plan_ollama — Ollama /api/chat, llama3.2:1b, only on low confidence
       → smart_fallback heuristics → teach prompt
   → commands execute on a dedicated worker thread (audio loop never
@@ -76,7 +76,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 
 ## Env vars
 
-`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `JARVIS_TTS` (supertonic|pocket|edge|speech|auto), `JARVIS_TTS_THREADS`, `JARVIS_SUPERTONIC_STEPS/SPEED/SID`, `JARVIS_POCKET_VOICE`, `JARVIS_WAKE_DUMP`, `JARVIS_WAKE_DEBUG`, `KWS_THRESHOLD`, `KWS_TINY_CHUNKS`, `JARVIS_KWS_PACK` (zh-en|gigaspeech), `JARVIS_WAKE_KWS_ONLY` (skip ASR while idle), `JARVIS_WAKE_ASR_ONLY` (legacy transcript-only wake), `JARVIS_WAKE_STREAMING=0` (disable streaming ASR), `HEX_BIN`, `TTS_VOICE`
+`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `JARVIS_TTS` (supertonic|pocket|edge|speech|auto), `JARVIS_TTS_THREADS`, `JARVIS_SUPERTONIC_STEPS/SPEED/SID`, `JARVIS_POCKET_VOICE`, `JARVIS_WAKE_DUMP`, `JARVIS_WAKE_DEBUG`, `KWS_THRESHOLD`, `KWS_TINY_CHUNKS`, `JARVIS_KWS_PACK` (zh-en|gigaspeech), `JARVIS_WAKE_KWS_ONLY` (skip ASR while idle), `JARVIS_WAKE_ASR_ONLY` (legacy transcript-only wake), `JARVIS_WAKE_STREAMING=0` (disable streaming ASR), `JARVIS_WAKE_STREAM_ASR=streaming|hybrid` (default hybrid: streaming partials for early wake, Parakeet for command text), `JARVIS_STREAM_PACK` (streaming ASR pack substring, default prefers 2023-06-26), `HEX_BIN`, `TTS_VOICE`
 
 ## Verified working
 

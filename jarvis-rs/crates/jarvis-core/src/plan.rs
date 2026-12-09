@@ -331,6 +331,12 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         (r"(?i)^stop\s+loading$", 34usize),
         // open current link in a new tab
         (r"(?i)^open\s+(?:this\s+|the\s+|current\s+)?link\s+in\s+(?:a\s+)?new\s+tab$", 35usize),
+        // "open my downloads" / "show pictures folder" — bare shell-folder
+        // opens with no file/folder suffix (must beat web-search fallback)
+        (r"(?i)^(?:open|launch|pull\s+up|bring\s+up)\s+(?:my\s+|the\s+|our\s+)?(desktop|downloads?|documents?|docs?|pictures?|photos?|videos?|music|recent(?:\s+files)?|downloads\s+folder|documents\s+folder)(?:\s+(?:folder|directory))?$", 36usize),
+        // "find my cv" / "locate my resume" — possessive "my" means a local
+        // file, not a web search (must beat the search_web fallback)
+        (r"(?i)^(?:find|locate|look\s+for|track\s+down)\s+my\s+(.+?)(?:\s+(?:file|document|folder|please))?$", 37usize),
     ] {
         if let Some(c) = caps(&re(pat), &t) {
             let mut d = OpData::new();
@@ -563,6 +569,32 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
                 }
                 35 => {
                     return vec![web_task(raw, "open the current link in a new tab".into(), OpData::new())];
+                }
+                36 => {
+                    let key = c.get(1).cloned().unwrap_or_default().to_lowercase();
+                    let key = key
+                        .strip_prefix("my ").or_else(|| key.strip_prefix("the "))
+                        .unwrap_or(&key)
+                        .to_string();
+                    let fop = match key.as_str() {
+                        "desktop" => "open_desktop",
+                        "downloads" | "download" | "downloads folder" => "open_downloads",
+                        "documents" | "document" | "docs" | "documents folder" => "open_documents",
+                        "pictures" | "photos" | "pictures folder" | "photo" => "open_pictures",
+                        "videos" => "open_videos",
+                        "music" => "open_music",
+                        "recent" | "recent files" => "open_recent",
+                        _ => "",
+                    };
+                    if !fop.is_empty() {
+                        d.insert("operation".into(), fop.into());
+                        return vec![op(fop, "", d, 0.97, raw)];
+                    }
+                }
+                37 => {
+                    d.insert("operation".into(), "find_file".into());
+                    d.insert("query".into(), c.get(1).cloned().unwrap_or_default().into());
+                    return vec![op("find_file", "", d, 0.95, raw)];
                 }
                 _ => {}
             }
