@@ -34,6 +34,7 @@ fn clean_app(v: &str) -> String {
 
 fn op(operation: &str, target: &str, data: OpData, confidence: f64, raw: &str) -> Op {
     let mut d = data;
+    d.entry("operation".to_string()).or_insert_with(|| operation.into());
     d.entry("safety_level".to_string()).or_insert_with(|| "safe".into());
     Op { raw: raw.to_string(), intent_type: "pc_action".into(), app: "pc".into(),
          target: target.to_string(), data: d, confidence }
@@ -58,6 +59,7 @@ fn app_target(app: &str) -> String {
         ("chrome", "chrome.exe"), ("edge", "msedge.exe"), ("brave", "brave.exe"),
         ("brave browser", "brave.exe"), ("vscode", "code"), ("vs code", "code"),
         ("visual studio code", "code"), ("explorer", "explorer.exe"),
+        ("file explorer", "explorer.exe"), ("windows explorer", "explorer.exe"),
         ("discord", "discord.exe"), ("spotify", "spotify.exe"), ("slack", "slack.exe"),
         ("whatsapp", "WhatsApp.exe"), ("telegram", "Telegram.exe"),
         ("teams", "ms-teams:"), ("zoom", "zoom.exe"), ("word", "winword.exe"),
@@ -83,6 +85,9 @@ pub(crate) fn normalize(raw: &str) -> String {
     let mut t = raw.trim().to_lowercase();
     while t.ends_with(|c: char| matches!(c, '?' | '!' | '.' | ',' | ';' | ':' | '"' | '\'')) {
         t.pop();
+    }
+    if let Some(rest) = t.strip_suffix(" please") {
+        t = rest.trim_end().to_string();
     }
     let mut t = t.trim().to_string();
     const FILLERS: &[&str] = &[
@@ -122,8 +127,18 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     }
     if let Some(c) = caps(&re(r"(?i)^type\s+(.+?)\s+(?:in|into|to)\s+(.+)$"), &t) {
         if c.len() >= 3 {
-            // "type hello in notepad" → type into app via desktop
+            let field = c[2].to_lowercase();
+            let web_field = ["page", "web", "search", "field", "box", "input", "form", "site", "browser"]
+                .iter().any(|w| field.contains(w));
             let mut d = OpData::new();
+            if web_field {
+                // "type hello in the search box" → in-page field via opencli
+                d.insert("operation".into(), "web_type".into());
+                d.insert("target".into(), c[2].clone().into());
+                d.insert("text".into(), c[1].clone().into());
+                return vec![op("web_type", "", d, 0.94, raw)];
+            }
+            // "type hello in notepad" → type into app via desktop
             d.insert("operation".into(), "desktop_type".into());
             d.insert("app".into(), c[2].clone().into());
             d.insert("field".into(), c[2].clone().into());
@@ -160,6 +175,11 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         if let Some(c) = caps(&re(pat), &t) {
             if c.len() >= 2 {
                 let app = clean_app(&c[1]);
+                // "go to top/bottom" is page scroll; "go/switch to tab N" is
+                // handled by the tab-switch pattern below — don't steal them.
+                if matches!(app.as_str(), "top" | "bottom") || app.starts_with("tab") {
+                    continue;
+                }
                 if app.contains('.') && !app.ends_with(' ') {
                     let mut d = OpData::new(); d.insert("app".into(), app.clone().into()); d.insert("url".into(), format!("https://{app}").into());
                     return vec![op("launch_app", &app, d, 0.96, raw)];
@@ -227,22 +247,183 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     }
 
 
+    // ── early helpers: specific handlers that must beat the generic
+    // web_pats/search fallbacks below (find-on-page, scroll, reload,
+    // bare keys, wait, dictation, console, incognito, memory prefix,
+    // formatting verbs, file/folder type phrases) ──
+    for (pat, make) in [
+        // find [X] on/in (this|the) page → find_on_page
+        (r#"(?i)^(?:find|search\s+for|look\s+for)(?:\s+for)?\s+[\"']?(.+?)[\"']?\s+(?:on|in)\s+(?:this|the)\s+page$"#, 0usize),
+        (r"(?i)^(?:find|search|look\s+for)(?:\s+for)?\s+(?:(?:on|in)\s+)?(?:(?:this|the)\s+)?page$", 1usize),
+        (r"(?i)^search\s+(?:this|the)\s+page$", 1usize),
+        // scroll variants → native scroll/go_to ops
+        (r"(?i)^scroll\s+(down|up)(?:\s+(?:the\s+|this\s+)?page)?$", 2usize),
+        (r"(?i)^scroll\s+to\s+(?:the\s+)?(top|bottom)(?:\s+of\s+(?:the\s+)?page)?$", 3usize),
+        // reload / hard reload
+        (r"(?i)^(?:(hard|force)\s+)?(?:reload|refresh)(?:\s+(?:the\s+)?page)?$", 4usize),
+        // bare key presses → native press (enigo works on any focused app)
+        (r"(?i)^(?:press|hit|push)\s+(enter|escape|esc|tab|backspace|delete|up|down|left|right|space|home|end|pageup|pagedown|f\d{1,2})$", 5usize),
+        // wait N seconds/minutes
+        (r"(?i)^wait\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|second|sec|minutes?|mins?|minute|min|hours?|hrs?|hour|hr)?$", 6usize),
+        // dictation without the "hex" prefix
+        (r"(?i)^(start|stop|toggle|begin|end|pause)\s+dictation$", 7usize),
+        // devtools console
+        (r"(?i)^(?:open|show|launch|bring\s+up|pull\s+up)\s+(?:the\s+|my\s+)?(?:(?:dev|developer|javascript|js)\s+)?console$", 8usize),
+        // incognito / private window
+        (r"(?i)^open\s+(?:an?\s+)?(incognito|private)(?:\s+(?:window|mode|browser|session))?$", 9usize),
+        // "search my memory for X" → memory op with query text
+        (r"(?i)^search\s+my\s+memory\s+(?:for\s+|about\s+)?(.+)$", 10usize),
+        // "make/set this bold" formatting verbs
+        (r"(?i)^(?:make|set)\s+(?:this|it|the\s+text|selected\s+text|the\s+selection)\s+(?:text\s+)?(bold|italic|underline|strikethrough|highlight(?:ed)?)$", 11usize),
+        // "open/find X file|folder|document" → open_file or find_file
+        (r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(.+?)\s+(?:file|folder|document|dir|directory)$", 12usize),
+        (r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(?:file|folder|document|dir|directory)\s+(.+)$", 13usize),
+    ] {
+        if let Some(c) = caps(&re(pat), &t) {
+            let mut d = OpData::new();
+            match make {
+                0 => {
+                    d.insert("operation".into(), "find_on_page".into());
+                    d.insert("text".into(), c.get(1).cloned().unwrap_or_default().into());
+                }
+                1 => {
+                    d.insert("operation".into(), "find_on_page".into());
+                    d.insert("text".into(), "".into());
+                }
+                2 => {
+                    let opname = if c[1].eq_ignore_ascii_case("down") { "scroll_down" } else { "scroll_up" };
+                    d.insert("operation".into(), opname.into());
+                    return vec![op(opname, "", d, 0.95, raw)];
+                }
+                3 => {
+                    let opname = if c[1].eq_ignore_ascii_case("top") { "go_to_top" } else { "go_to_bottom" };
+                    d.insert("operation".into(), opname.into());
+                    return vec![op(opname, "", d, 0.95, raw)];
+                }
+                4 => {
+                    // caps() yields "" for non-participating groups, not None.
+                    let hard = c.get(1).map(|s| !s.is_empty()).unwrap_or(false);
+                    let opname = if hard { "hard_reload" } else { "reload" };
+                    d.insert("operation".into(), opname.into());
+                    return vec![op(opname, "", d, 0.95, raw)];
+                }
+                5 => {
+                    let key = match c[1].to_lowercase().as_str() {
+                        "esc" => "escape".to_string(),
+                        k => k.to_string(),
+                    };
+                    d.insert("operation".into(), "press".into());
+                    d.insert("key".into(), key.into());
+                    return vec![op("press", "", d, 0.95, raw)];
+                }
+                6 => {
+                    let n: f64 = c[1].parse().unwrap_or(1.0);
+                    let unit = c.get(2).map(|s| s.to_lowercase()).unwrap_or_default();
+                    let secs = if unit.starts_with("h") { n * 3600.0 }
+                        else if unit.starts_with("m") { n * 60.0 }
+                        else { n };
+                    d.insert("operation".into(), "wait".into());
+                    d.insert("seconds".into(), secs.into());
+                    return vec![op("wait", "", d, 0.95, raw)];
+                }
+                7 => {
+                    let verb = c[1].to_lowercase();
+                    let action = match verb.as_str() {
+                        "begin" | "start" => "start",
+                        "end" | "stop" => "stop",
+                        _ => "toggle",
+                    };
+                    d.insert("operation".into(), "hex_dictation".into());
+                    d.insert("action".into(), action.into());
+                    d.insert("raw".into(), "false".into());
+                    return vec![op("hex_dictation", "", d, 0.95, raw)];
+                }
+                8 => {
+                    d.insert("operation".into(), "open_console".into());
+                    return vec![op("open_console", "", d, 0.95, raw)];
+                }
+                9 => {
+                    d.insert("operation".into(), "open_incognito".into());
+                    return vec![op("open_incognito", "", d, 0.95, raw)];
+                }
+                10 => {
+                    d.insert("operation".into(), "search_memory".into());
+                    d.insert("text".into(), c.get(1).cloned().unwrap_or_default().into());
+                    d.insert("scope".into(), "all".into());
+                    return vec![op("search_memory", "", d, 0.95, raw)];
+                }
+                11 => {
+                    let word = c[1].to_lowercase();
+                    let opname = match word.as_str() {
+                        "bold" => "text_bold",
+                        "italic" => "text_italic",
+                        "underline" => "text_underline",
+                        "strikethrough" => "text_strikethrough",
+                        _ => "text_highlight",
+                    };
+                    d.insert("operation".into(), opname.into());
+                    return vec![op(opname, "", d, 0.95, raw)];
+                }
+                12 | 13 => {
+                    let target = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+                    let verb = t.split_whitespace().next().unwrap_or("").to_lowercase();
+                    // "open downloads folder" → the dedicated folder op, not a
+                    // file search that can't resolve "downloads".
+                    let folder_op = match target.to_lowercase().as_str() {
+                        "desktop" => Some("open_desktop"),
+                        "downloads" | "download" => Some("open_downloads"),
+                        "documents" | "document" | "docs" => Some("open_documents"),
+                        "pictures" | "photos" | "pictures folder" => Some("open_pictures"),
+                        "videos" => Some("open_videos"),
+                        "music" => Some("open_music"),
+                        "recent" | "recent files" => Some("open_recent"),
+                        _ => None,
+                    };
+                    if matches!(verb.as_str(), "open" | "launch" | "show") {
+                        if let Some(fop) = folder_op {
+                            d.insert("operation".into(), fop.into());
+                            return vec![op(fop, &target, d, 0.97, raw)];
+                        }
+                        // "open file explorer" / "open explorer file" → the app,
+                        // not a filesystem path that can't resolve.
+                        if matches!(target.to_lowercase().as_str(), "explorer" | "file explorer") {
+                            d.insert("operation".into(), "launch_app".into());
+                            d.insert("app".into(), "explorer.exe".into());
+                            return vec![op("launch_app", &target, d, 0.95, raw)];
+                        }
+                        d.insert("operation".into(), "open_file".into());
+                        d.insert("path".into(), target.clone().into());
+                        return vec![op("open_file", &target, d, 0.95, raw)];
+                    }
+                    d.insert("operation".into(), "find_file".into());
+                    d.insert("query".into(), target.clone().into());
+                    return vec![op("find_file", &target, d, 0.92, raw)];
+                }
+                _ => {}
+            }
+            if make <= 1 {
+                return vec![op("find_on_page", "", d, 0.95, raw)];
+            }
+        }
+    }
+
     // ── web element ops (click/type/fill X on page) ──
+    // NOTE: bare keys/scroll/back/forward/reload are handled by the early
+    // helpers above (native enigo ops) — only page-scoped variants belong here.
     let web_pats: &[(&str, &str, &str)] = &[
+        // bare key names → native press (must precede the web_click "press" rule)
+        (r"(?i)^(?:press|hit|push)\s+(enter|escape|esc|tab|backspace|delete|up|down|left|right|space|home|end|pageup|pagedown|f\d{1,2})$", "press", "key"),
         (r"(?i)^click\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+(?:button|link|tab|icon|item|element))?$", "web_click", "target"),
         (r"(?i)^press\s+(?:the\s+)?(.+?)(?:\s+(?:key|button))?$", "web_click", "target"),
         (r#"(?i)^type\s+[\"']?(.+?)[\"']?\s+(?:in|into|to)\s+(?:the\s+)?(.+?)(?:\s+(?:field|box|input))?$"#, "web_type", "text"),
         (r#"(?i)^fill\s+(?:in\s+)?(?:the\s+)?(.+?)\s+(?:with|as)\s+[\"']?(.+?)[\"']?$"#, "web_fill", "value"),
         (r#"(?i)^search\s+(?:the\s+)?(?:web|online|internet)\s+(?:for\s+)?[\"']?(.+?)[\"']?$"#, "web_task", ""),
         (r#"(?i)^search\s+(?:for\s+)?[\"']?(.+?)[\"']?$"#, "web_task", ""),
-        (r"(?i)^scroll\s+(down|up|to\s+top|to\s+bottom)$", "web_scroll", "direction"),
-        (r"(?i)^go\s+back$", "web_back", ""),
-        (r"(?i)^go\s+forward$", "web_forward", ""),
-        (r"(?i)^reload(?:\s+the\s+page)?$", "web_reload", ""),
-        (r"(?i)^read\s+(?:the\s+)?(?:page|this|it)$", "web_read", ""),
-        (r"(?i)^what(?:'s| is)\s+on\s+(?:the\s+)?(?:page|screen)$", "web_read", ""),
         (r"(?i)^evaluate\s+(.+)$", "web_eval", "js"),
-        (r"(?i)^press\s+(enter|escape|tab|backspace|delete|up|down|left|right|space|f\d+)$", "web_keys", "key"),
+        (r"(?i)^read\s+(?:the\s+)?(?:page|this|it)$", "web_read", ""),
+        (r"(?i)^read\s+(?:this|the)\s+page$", "web_read", ""),
+        (r"(?i)^read\s+(?:this|the)\s+(?:url|link)$", "web_read", ""),
+        (r"(?i)^what(?:'s| is)\s+on\s+(?:the\s+)?(?:page|screen)$", "web_read", ""),
     ];
     for (pat, operation, slot) in web_pats {
         if let Some(c) = caps(&re(pat), &t) {
@@ -266,8 +447,10 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
                     d.insert("direction".into(), c[1].clone().into());
                     return vec![op(operation, "", d, 0.95, raw)];
                 }
-                "web_keys" => {
-                    d.insert("key".into(), c[1].clone().into());
+                "web_keys" | "press" => {
+                    let key = c[1].to_lowercase();
+                    let key = if key == "esc" { "escape".into() } else { key };
+                    d.insert("key".into(), key.into());
                     return vec![op(operation, "", d, 0.95, raw)];
                 }
                 "web_eval" => {
@@ -284,13 +467,15 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     }
 
     // ── tab management ──
+    // Open/close use native hotkeys (work in any app); web_tab is kept for
+    // switching to a numbered tab, which has no native equivalent.
     if caps(&re(r"(?i)^(?:open|new|create)\s+(?:a\s+|new\s+)?tab$"), &t).is_some() {
-        let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "new".into());
-        return vec![op("web_tab", "", d, 0.97, raw)];
+        let mut d = OpData::new(); d.insert("operation".into(), "new_tab".into());
+        return vec![op("new_tab", "", d, 0.97, raw)];
     }
-    if caps(&re(r"(?i)^(?:close|kill)\s+(?:this\s+|the\s+|current\s+)?tab$"), &t).is_some() {
-        let mut d = OpData::new(); d.insert("operation".into(), "web_tab".into()); d.insert("tab_action".into(), "close".into());
-        return vec![op("web_tab", "", d, 0.97, raw)];
+    if caps(&re(r"(?i)^(?:close|kill|shut)\s+(?:this\s+|the\s+|current\s+)?tab$"), &t).is_some() {
+        let mut d = OpData::new(); d.insert("operation".into(), "close_tab".into());
+        return vec![op("close_tab", "", d, 0.97, raw)];
     }
     // "close <app>" → focus that app via agent-desktop, then Alt+F4
     // (mirrors Python's close_app_window reflex).
@@ -359,30 +544,7 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         }
     }
 
-    // ── "open/find X file|folder|document" → open_file or find_file ──
-    // Mirrors planner.py's file_type_suffix / file_type_prefix.
-    for pat in [
-        r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(.+?)\s+(?:file|folder|document|dir|directory)$",
-        r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(?:file|folder|document|dir|directory)\s+(.+)$",
-    ] {
-        if let Some(c) = caps(&re(pat), &t) {
-            if c.len() >= 2 {
-                let target = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
-                let verb = t.split_whitespace().next().unwrap_or("").to_lowercase();
-                let operation = if matches!(verb.as_str(), "open" | "launch" | "show") {
-                    "open_file"
-                } else {
-                    "find_file"
-                };
-                let mut d = OpData::new();
-                d.insert("operation".into(), operation.into());
-                d.insert("path".into(), target.clone().into());
-                d.insert("query".into(), target.clone().into());
-                d.insert("safety_level".into(), "safe".into());
-                return vec![op(operation, &target, d, 0.98, raw)];
-            }
-        }
-    }
+    // (file/folder type phrases are handled in the early-helpers block above)
     let memory_triggers = ["search my memory", "search memory", "recall", "what do you know about me",
         "what do you remember", "what do you remember about me", "what have i done", "what did i do",
         "what did i do yesterday", "what did i do last week", "remember that", "what do you know"];
@@ -503,6 +665,32 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         ("current time", "get_current_time"), ("the time", "get_current_time"),
         ("how is the pc", "get_system_health"), ("cpu usage", "get_system_health"),
         ("how's the pc", "get_system_health"), ("pc health", "get_system_health"),
+        // browser nav synonyms
+        ("browser back", "browser_back"), ("browser forward", "browser_forward"),
+        ("back a page", "browser_back"), ("forward a page", "browser_forward"),
+        // devtools console / incognito phrasing
+        ("open console", "open_console"), ("show console", "open_console"),
+        ("developer console", "open_console"), ("javascript console", "open_console"),
+        ("open devtools", "open_console"), ("devtools", "open_console"),
+        ("open incognito window", "open_incognito"), ("incognito window", "open_incognito"),
+        ("incognito mode", "open_incognito"), ("private browsing", "open_incognito"),
+        ("open private window", "open_incognito"), ("private window", "open_incognito"),
+        // list / formatting synonyms
+        ("bulleted list", "insert_bullet_list"), ("unordered list", "insert_bullet_list"),
+        ("ordered list", "insert_numbered_list"), ("numbered list", "insert_numbered_list"),
+        ("highlight text", "text_highlight"), ("highlight this", "text_highlight"),
+        ("make text bold", "text_bold"), ("make text italic", "text_italic"),
+        // indent/outdent phrasing
+        ("tab in", "indent"), ("dedent", "outdent"), ("shift tab", "outdent"),
+        ("tab out", "outdent"),
+        // zoom phrasing
+        ("normal zoom", "zoom_reset"), ("zoom normal", "zoom_reset"),
+        ("actual size", "zoom_reset"), ("zoom to actual size", "zoom_reset"),
+        ("make text bigger", "zoom_in"), ("make text smaller", "zoom_out"),
+        ("bigger text", "zoom_in"), ("smaller text", "zoom_out"),
+        // redo phrasing
+        ("do that again", "redo"), ("repeat that", "redo"), ("do it again", "redo"),
+        ("never mind that", "undo"),
     ];
 
     // Reflexes that carry extra op data (apps, hotkey keys, settings pages).
@@ -605,6 +793,66 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         }
     }
 
+    // ── rename (Explorer selection) + guarded verbs ──
+    // Mirrors planner.py's rename_dual/rename_single/guarded, plus natural
+    // variants ("name this file X", "remove/erase X"). Runs before the
+    // generic app-launch fallbacks so "run command X" isn't eaten by `run`.
+    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(.+?)\s+(?:to|as|into)\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            let new_name = c[2].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+            let mut d = OpData::new();
+            d.insert("operation".into(), "rename_file".into());
+            d.insert("new_name".into(), new_name.clone().into());
+            d.insert("safety_level".into(), "confirm".into());
+            d.insert("requires_confirmation".into(), true.into());
+            return vec![op("rename_file", &new_name, d, 0.96, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(?:this|it|the selected item)?\s*(?:to|as|into)\s+(.+)$"), &t) {
+        if c.len() >= 2 {
+            let new_name = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+            let mut d = OpData::new();
+            d.insert("operation".into(), "rename_file".into());
+            d.insert("new_name".into(), new_name.clone().into());
+            d.insert("safety_level".into(), "confirm".into());
+            d.insert("requires_confirmation".into(), true.into());
+            return vec![op("rename_file", &new_name, d, 0.96, raw)];
+        }
+    }
+    // "name this file taxes2026" / "rename it report" (no to/as/into)
+    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(?:the selected item|this file|the file|that file|this|it)\s+(.+)$"), &t) {
+        if c.len() >= 2 {
+            let new_name = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+            if !new_name.is_empty() {
+                let mut d = OpData::new();
+                d.insert("operation".into(), "rename_file".into());
+                d.insert("new_name".into(), new_name.clone().into());
+                d.insert("safety_level".into(), "confirm".into());
+                d.insert("requires_confirmation".into(), true.into());
+                return vec![op("rename_file", &new_name, d, 0.94, raw)];
+            }
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(delete|remove|erase|kill|taskkill|run\s+command|install)\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            let verb = c[1].to_lowercase();
+            let target = c[2].trim().to_string();
+            let operation: &str = match verb.as_str() {
+                "run command" => "shell",
+                "remove" | "erase" => "delete",
+                "taskkill" => "kill",
+                _ => verb.as_str(),
+            };
+            let safety = if matches!(operation, "shell" | "install") { "forbidden" } else { "confirm" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), operation.into());
+            d.insert("target".into(), target.clone().into());
+            d.insert("safety_level".into(), safety.into());
+            d.insert("requires_confirmation".into(), (safety == "confirm").into());
+            return vec![op(operation, &target, d, 0.9, raw)];
+        }
+    }
+
     // ── generic fallbacks ──
     // bare app name: "notepad", "chrome", "task manager"
     if COMMON_APPS.contains(&t.as_str()) || app_target(&t) != t {
@@ -613,8 +861,8 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         d.insert("app".into(), app_target(&t).into());
         return vec![op("launch_app", &t, d, 0.94, raw)];
     }
-    // open/launch <app>
-    if let Some(c) = caps(&re(r"(?i)^(?:open|launch|start|run)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|program))?$"), &t) {
+    // open/launch <app> — generous verb set for natural phrasing
+    if let Some(c) = caps(&re(r"(?i)^(?:open|launch|start|run|fire\s+up|boot\s+up|spin\s+up|pull\s+up|bring\s+up|activate|open\s+up|fire|boot|start\s+up|load)\s+(?:the\s+|my\s+|a\s+|an\s+)?(.+?)(?:\s+(?:app|application|program))?$"), &t) {
         if c.len() >= 2 {
             let app = clean_app(&c[1]);
             if app.contains('.') && !app.ends_with(' ') && (app.contains("http") || app.contains("www") || app.split('.').count() >= 2 && !COMMON_APPS.contains(&app.as_str())) {
@@ -647,8 +895,8 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         d.insert("operation".into(), "desktop_status".into());
         return vec![op("desktop_status", "", d, 0.9, raw)];
     }
-    // "in <app>, click/type X" desktop phrasing
-    if let Some(c) = caps(&re(r"(?i)^in\s+(.+?),\s*(?:click|press|tap)\s+(.+)$"), &t) {
+    // "in <app>, click/type X" desktop phrasing (comma optional)
+    if let Some(c) = caps(&re(r"(?i)^in\s+(.+?)\s*,?\s*(?:click|press|tap)\s+(.+)$"), &t) {
         if c.len() >= 3 {
             let mut d = OpData::new();
             d.insert("operation".into(), "desktop_click".into());
@@ -657,7 +905,7 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             return vec![op("desktop_click", "", d, 0.92, raw)];
         }
     }
-    if let Some(c) = caps(&re(r#"(?i)^in\s+(.+?),\s*type\s+[\"']?(.+?)[\"']?$"#), &t) {
+    if let Some(c) = caps(&re(r#"(?i)^in\s+(.+?)\s*,?\s*type\s+[\"']?(.+?)[\"']?$"#), &t) {
         if c.len() >= 3 {
             let mut d = OpData::new();
             d.insert("operation".into(), "desktop_type".into());
@@ -666,45 +914,6 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             return vec![op("desktop_type", "", d, 0.92, raw)];
         }
     }
-    // ── rename (Explorer selection) + guarded verbs ──
-    // Mirrors planner.py's rename_dual/rename_single and guarded patterns.
-    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(.+?)\s+(?:to|as|into)\s+(.+)$"), &t) {
-        if c.len() >= 3 {
-            let new_name = c[2].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
-            let mut d = OpData::new();
-            d.insert("operation".into(), "rename_file".into());
-            d.insert("new_name".into(), new_name.clone().into());
-            d.insert("safety_level".into(), "confirm".into());
-            d.insert("requires_confirmation".into(), true.into());
-            return vec![op("rename_file", &new_name, d, 0.96, raw)];
-        }
-    }
-    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(?:this|it|the selected item)?\s*(?:to|as|into)\s+(.+)$"), &t) {
-        if c.len() >= 2 {
-            let new_name = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
-            let mut d = OpData::new();
-            d.insert("operation".into(), "rename_file".into());
-            d.insert("new_name".into(), new_name.clone().into());
-            d.insert("safety_level".into(), "confirm".into());
-            d.insert("requires_confirmation".into(), true.into());
-            return vec![op("rename_file", &new_name, d, 0.96, raw)];
-        }
-    }
-    if let Some(c) = caps(&re(r"(?i)^(delete|kill|run command|install)\s+(.+)$"), &t) {
-        if c.len() >= 3 {
-            let verb = c[1].to_lowercase();
-            let target = c[2].trim().to_string();
-            let operation = if verb == "run command" { "shell" } else { verb.as_str() };
-            let safety = if matches!(operation, "shell" | "install") { "forbidden" } else { "confirm" };
-            let mut d = OpData::new();
-            d.insert("operation".into(), operation.into());
-            d.insert("target".into(), target.clone().into());
-            d.insert("safety_level".into(), safety.into());
-            d.insert("requires_confirmation".into(), (safety == "confirm").into());
-            return vec![op(operation, &target, d, 0.9, raw)];
-        }
-    }
-
     // screenshot variants
     if caps(&re(r"(?i)screenshot"), &t).is_some() {
         let mut d = OpData::new();

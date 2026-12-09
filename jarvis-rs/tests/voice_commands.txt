@@ -1,0 +1,435 @@
+# JARVIS-RS voice command regression corpus.
+# Format: phrase<TAB>expected_operation   (# comments, blanks skipped)
+# Expected ops are executor dispatch names; "*" = any non-empty plan is fine.
+# Run: jarvis.exe --plan-file tests/voice_commands.txt
+
+# ── window management ──
+minimize window	minimize_window
+minimize	minimize_window
+minimize this window	minimize_window
+minimize the window	minimize_window
+maximize window	maximize_window
+maximize	maximize_window
+close window	close_window
+close this window	close_window
+close the window	close_window
+shut this window	close_window
+dismiss this window	close_window
+switch window	switch_window
+switch app	switch_window
+switch to window	switch_window
+alt tab	switch_window
+switch to chrome	switch_window
+snap left	snap_left
+snap right	snap_right
+snap window left	snap_left
+fullscreen	fullscreen
+full screen	fullscreen
+exit fullscreen	fullscreen
+
+# ── browser tabs ──
+new tab	new_tab
+open new tab	new_tab
+open a tab	new_tab
+open tab	new_tab
+create tab	new_tab
+new tab please	new_tab
+close tab	close_tab
+close this tab	close_tab
+close the tab	close_tab
+kill this tab	close_tab
+shut this tab	close_tab
+next tab	next_tab
+previous tab	prev_tab
+prev tab	prev_tab
+switch to tab 3	web_tab
+go to tab 2	web_tab
+reopen closed tab	reopen_closed_tab
+reopen tab	reopen_closed_tab
+undo close tab	reopen_closed_tab
+bring back closed tab	reopen_closed_tab
+duplicate tab	duplicate_tab
+duplicate this tab	duplicate_tab
+
+# ── page / scroll / zoom ──
+scroll down	scroll_down
+scroll down the page	scroll_down
+scroll up	scroll_up
+scroll to bottom	go_to_bottom
+scroll to top	go_to_top
+go to top	go_to_top
+top of page	go_to_top
+home	go_to_top
+go to bottom	go_to_bottom
+bottom of page	go_to_bottom
+end	go_to_bottom
+page down	page_down
+page up	page_up
+reload	reload
+refresh page	reload
+reload the page	reload
+refresh	reload
+hard reload	hard_reload
+force reload	hard_reload
+go back	browser_back
+browser back	browser_back
+go forward	browser_forward
+browser forward	browser_forward
+focus address bar	focus_address_bar
+address bar	focus_address_bar
+zoom in	zoom_in
+make text bigger	zoom_in
+zoom out	zoom_out
+make text smaller	zoom_out
+reset zoom	zoom_reset
+normal zoom	zoom_reset
+find on page	find_on_page
+search this page	find_on_page
+find something on this page	find_on_page
+copy url	copy_current_url
+copy link	copy_current_url
+copy current url	copy_current_url
+inspect element	inspect_element
+dev tools	open_console
+open console	open_console
+show console	open_console
+history	show_history
+show history	show_history
+bookmarks	show_bookmarks
+show bookmarks	show_bookmarks
+downloads	show_downloads
+show downloads	show_downloads
+incognito	open_incognito
+private window	open_incognito
+open incognito window	open_incognito
+
+# ── editing / text ──
+bold	text_bold
+make this bold	text_bold
+italic	text_italic
+underline	text_underline
+strikethrough	text_strikethrough
+highlight text	text_highlight
+bullet list	insert_bullet_list
+bulleted list	insert_bullet_list
+numbered list	insert_numbered_list
+ordered list	insert_numbered_list
+indent	indent
+tab in	indent
+outdent	outdent
+shift tab	outdent
+dedent	outdent
+undo	undo
+undo that	undo
+redo	redo
+do that again	redo
+select all	select_all
+select everything	select_all
+copy	copy
+copy that	copy
+cut	cut
+cut that	cut
+paste	paste
+paste that	paste
+paste it here	paste
+save	save_file
+save file	save_file
+save this	save_file
+save my work	save_file
+
+# ── media / volume ──
+volume up	volume_up
+turn volume up	volume_up
+louder	volume_up
+make it louder	volume_up
+increase volume	volume_up
+volume down	volume_down
+turn volume down	volume_down
+quieter	volume_down
+make it quieter	volume_down
+decrease volume	volume_down
+mute	mute
+mute sound	volume_mute
+mute sounds	volume_mute
+turn off sound	volume_mute
+turn sound off	volume_mute
+stop sounds	volume_mute
+unmute	unmute
+turn sound back on	volume_mute
+play	media_play_pause
+pause	media_play_pause
+play pause	media_play_pause
+pause the music	media_play_pause
+resume music	media_play_pause
+next track	media_next
+next song	media_next
+skip this song	media_next
+skip track	media_next
+previous track	media_previous
+previous song	media_previous
+go back a song	media_previous
+
+# ── system / settings ──
+lock pc	lock_pc
+lock my pc	lock_pc
+lock computer	lock_pc
+lock screen	lock_pc
+lock the computer	lock_pc
+open task manager	open_task_manager
+task manager	open_task_manager
+empty recycle bin	empty_recycle_bin
+empty trash	empty_recycle_bin
+empty the recycle bin	empty_recycle_bin
+toggle night light	toggle_night_light
+night light	toggle_night_light
+turn on night light	toggle_night_light
+focus assist	toggle_focus_assist
+focus mode	toggle_focus_assist
+do not disturb	toggle_focus_assist
+open settings	open_settings
+settings	open_settings
+system settings	open_settings
+display settings	launch_app
+wifi settings	launch_app
+bluetooth settings	launch_app
+control panel	open_settings
+device manager	launch_app
+registry editor	launch_app
+disk cleanup	launch_app
+resource monitor	launch_app
+system properties	launch_app
+clipboard history	hotkey
+show clipboard	hotkey
+magnifier	launch_app
+narrator	launch_app
+onscreen keyboard	launch_app
+snipping tool	launch_app
+sound mixer	launch_app
+projector	launch_app
+connect display	launch_app
+break reminder	break_timer
+take a break	break_timer
+remind me to take a break	break_timer
+
+# ── folders ──
+open desktop	open_desktop
+show desktop	open_desktop
+desktop	open_desktop
+open downloads	open_downloads
+open documents	open_documents
+open pictures	open_pictures
+open videos	open_videos
+open music	open_music
+open recent	open_recent
+recent files	open_recent
+recent documents	open_recent
+
+# ── system queries ──
+what time is it	get_current_time
+what's the time	get_current_time
+what time	get_current_time
+the time	get_current_time
+current time	get_current_time
+got the time	get_current_time
+what's the current time	get_current_time
+what date is it	get_current_date
+what's the date	get_current_date
+what day is it	get_current_date
+today's date	get_current_date
+who am i	get_current_user
+my username	get_current_user
+my name	get_current_user
+current user	get_current_user
+who is logged in	get_current_user
+what's my ip	get_ip_address
+what is my ip	get_ip_address
+my ip	get_ip_address
+ip address	get_ip_address
+screen resolution	get_screen_resolution
+what's my resolution	get_screen_resolution
+display resolution	get_screen_resolution
+battery status	get_battery_status
+check battery	get_battery_status
+battery level	get_battery_status
+how's my battery	get_battery_status
+how much battery	get_battery_status
+system health	get_system_health
+pc health	get_system_health
+how's my pc	get_system_health
+how is the pc	get_system_health
+cpu usage	get_system_health
+system status	chat
+
+# ── files ──
+find my resume	find_file
+find my taxes	find_file
+find my homework folder	find_file
+open my resume file	open_file
+open the report document	open_file
+open downloads folder	open_downloads
+find folder called projects	find_file
+search for my cv file	find_file
+delete my downloads junk.txt	delete
+remove test file	delete
+delete that file	delete
+kill notepad	kill
+kill chrome	kill
+kill task manager	kill
+taskkill spotify	kill
+rename this to report final	rename_file
+rename it to new name	rename_file
+name this file taxes2026	rename_file
+rename folder to archive	rename_file
+take a screenshot	screenshot
+screenshot	screenshot
+capture the screen	screenshot
+take screenshot	screenshot
+grab a screenshot	screenshot
+screen capture	screenshot
+take a screen shot	screenshot
+
+# ── launch apps ──
+open notepad	launch_app
+launch notepad	launch_app
+start notepad	launch_app
+run notepad	launch_app
+open calculator	launch_app
+launch calculator	launch_app
+open paint	launch_app
+fire up paint	launch_app
+boot up notepad	launch_app
+fire up spotify	launch_app
+pull up spotify	launch_app
+spin up discord	launch_app
+open chrome	launch_app
+launch chrome	launch_app
+open vscode	launch_app
+open visual studio code	launch_app
+open word	launch_app
+open excel	launch_app
+open powerpoint	launch_app
+open outlook	launch_app
+open teams	launch_app
+open zoom	launch_app
+open obs	launch_app
+open steam	launch_app
+open firefox	launch_app
+notepad	launch_app
+chrome	launch_app
+spotify	launch_app
+calculator	launch_app
+task manager	open_task_manager
+open cmd	launch_app
+open powershell	launch_app
+open terminal	launch_app
+open windows terminal	launch_app
+open explorer	launch_app
+open file explorer	launch_app
+
+# ── websites / urls ──
+open youtube	launch_app
+open google	launch_app
+open gmail	launch_app
+open netflix	launch_app
+open github	launch_app
+open reddit	launch_app
+open twitter	launch_app
+open maps	launch_app
+open drive	launch_app
+go to youtube.com	launch_app
+take me to github.com	launch_app
+visit google.com	launch_app
+open https://example.com	launch_app
+browse to stackoverflow.com	launch_app
+
+# ── web search ──
+search the web for pizza	web_task
+search online for pizza recipes	web_task
+look up pizza near me	web_task
+google pizza	web_task
+search for cat videos	web_task
+find pizza restaurants	web_task
+search youtube for lofi beats	web_task
+search for rust tutorials on youtube	web_task
+youtube search for funny cats	web_task
+go to google and search for weather	web_task
+search for laptops on amazon	web_task
+look up flights to paris	web_task
+what's the weather	web_task
+weather today	web_task
+
+# ── web element ops ──
+click the search button	web_click
+click login	web_click
+click on the submit button	web_click
+press the enter button	web_click
+type hello world in the search box	web_type
+type my email in the email field	web_type
+fill the form with test data	web_fill
+fill username with admin	web_fill
+evaluate document.title	web_eval
+scroll down the page	scroll_down
+scroll up the page	scroll_up
+scroll to top	go_to_top
+scroll to bottom	go_to_bottom
+read the page	web_read
+what's on the page	web_read
+read this page	web_read
+click the first result	web_task
+press enter	press
+press escape	press
+press tab	press
+hit enter	press
+
+# ── dictation / meetings / reach ──
+start dictation	hex_dictation
+stop dictation	hex_dictation
+toggle dictation	hex_dictation
+hex status	hex_status
+show my meetings	hex_meetings
+list my meetings	hex_meetings
+search my meetings for standup	hex_meetings
+hex dictation start	hex_dictation
+transcribe this file	reach_transcribe
+video info for this url	reach_video_info
+get subtitles for this video	reach_subtitles
+read this url	web_read
+bili search rust	reach_bili_search
+
+# ── reminders / chat ──
+remind me in 5 minutes to stretch	reminder
+remind me in 30 seconds to check the oven	reminder
+remind me in 2 hours to call mom	reminder
+remind me in 1 hour to drink water	reminder
+tell me a joke	chat_reflex
+tell me a story	chat
+what's the meaning of life	*
+who are you	chat
+introduce yourself	chat
+good morning	chat
+hello jarvis	chat_reflex
+thank you	chat
+draft a reply saying sounds good	chat_reflex
+write an email to my boss	chat_reflex
+correct this sentence	chat_reflex
+
+# ── misc / edge cases ──
+please open notepad	launch_app
+hey jarvis open notepad	launch_app
+jarvis close youtube	desktop_press
+close youtube	desktop_press
+close spotify	desktop_press
+in chrome click the menu	desktop_click
+in notepad type hello there	desktop_type
+desktop status	desktop_status
+what did I do yesterday	search_memory
+search my memory for pizza	search_memory
+what do you remember about me	search_memory
+install vscode	install
+run command format c:	shell
+wait 5 seconds	wait
+wait two seconds	*
+say hello world	*
+help	*
+status	reach_status
+do something random	*

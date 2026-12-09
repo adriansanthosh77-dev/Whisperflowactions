@@ -68,6 +68,7 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 - MCP server tools: jarvis_run/jarvis_plan/jarvis_execute/jarvis_status via rmcp stdio
 - Phrase regression: ~345 extracted phrases, 220 clean + artifacts; bare app names now launch
 - File/process ops ported (exec/files.rs): find_file (SAFE_DIRS search + open), delete (safe-dir guarded), kill (taskkill /F /IM), rename_file (Explorer selection via Shell.Application COM), screenshot (System.Drawing → data/screenshots/). Planner emits them via file_type_*/rename_*/guarded patterns; op() now preserves explicit safety_level (was resetting to "safe")
+- Voice-command corpus: `tests/voice_commands.txt` (~399 phrases w/ expected ops) + `jarvis --plan-file <file>` batch mode (prints phrase/fast|intent|llm|fallback/op). Current: 399/399 plan correctly — 337 fast, 51 intent, 7 llm. Notable planner fixes: op() now writes `operation` into data (speed-dial/URL ops were dispatching as pc_action and failing); llm step_to_op preserves LLM safety_level; early-helpers block handles find-on-page/scroll/reload/keys/wait/dictation/console/incognito/memory/formatting/file-type before generic web patterns; guarded verbs incl. remove/erase/taskkill; "in APP click/type" comma optional; launch verbs incl. fire up/boot up/pull up
 
 ## Known gaps / next work
 

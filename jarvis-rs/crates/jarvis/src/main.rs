@@ -112,6 +112,38 @@ fn main() {
         return;
     }
 
+    // Batch regression mode: one phrase per line ("#" comments and blank
+    // lines skipped). Prints `phrase<TAB>tier<TAB>op1|op2|...` so coverage
+    // can be diffed against an expected-op column.
+    if args[0] == "--plan-file" {
+        let path = args.get(1).cloned().unwrap_or_default();
+        if path.is_empty() {
+            eprintln!("usage: jarvis --plan-file <phrases.txt>");
+            std::process::exit(2);
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => { eprintln!("cannot read {path}: {e}"); std::process::exit(2); }
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Optional second TSV column = expected op (ignored here,
+            // used by external diff tooling).
+            let phrase = line.split('\t').next().unwrap_or(line).trim();
+            let (tier, ops) = plan_tiered(phrase);
+            let ops_str = if ops.is_empty() {
+                "(none)".to_string()
+            } else {
+                ops.iter().map(|o| o.operation()).collect::<Vec<_>>().join("|")
+            };
+            println!("{phrase}\t{tier}\t{ops_str}");
+        }
+        return;
+    }
+
     // Executor construction (enigo + backend resolution) only when needed.
     let executor = PcExecutor::new();
 
@@ -217,6 +249,22 @@ fn listen_loop() {
         println!("{} {}", if failed { "FAIL" } else { "OK" }, reply);
         jarvis_core::tts::speak_async(&reply);
     }
+}
+
+/// Same cascade as jarvis_core::plan, but reports which tier produced the ops.
+fn plan_tiered(text: &str) -> (&'static str, Vec<Op>) {
+    let ops = jarvis_core::plan::fast_plan(text);
+    if !ops.is_empty() {
+        return ("fast", ops);
+    }
+    if let Some(op) = jarvis_core::intent::plan_intent(text) {
+        return ("intent", vec![op]);
+    }
+    let ops = jarvis_core::llm::plan_ollama(text);
+    if !ops.is_empty() {
+        return ("llm", ops);
+    }
+    ("fallback", jarvis_core::llm::smart_fallback(text))
 }
 
 /// Pull the transcript text out of a `hex dictation stop --print` result.

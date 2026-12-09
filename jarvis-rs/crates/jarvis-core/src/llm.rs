@@ -157,7 +157,7 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
             if app_val.contains('.') && !d.contains_key("url") {
                 d.insert("url".into(), app_val.into());
             }
-            d.insert("safety_level".into(), "safe".into());
+            d.entry("safety_level".to_string()).or_insert_with(|| "safe".into());
             Op::new("pc_action", "pc", &target, d)
         }
         "browser_action" => {
@@ -197,7 +197,7 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
         }
         "pc_action" => {
             let mut d = data.clone();
-            d.insert("safety_level".into(), "safe".into());
+            d.entry("safety_level".to_string()).or_insert_with(|| "safe".into());
             Op::new("pc_action", "pc", &target, d)
         }
         "chat" => {
