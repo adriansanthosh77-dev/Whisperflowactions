@@ -232,6 +232,71 @@ pub fn speak_yes() {
     }
 }
 
+/// Short synthesized earcon — no TTS, no network. Two soft sine notes with
+/// an exponential decay envelope: ascending for success, descending for
+/// failure. Played through the same persistent rodio stream as everything
+/// else, so it costs ~10 ms to queue.
+static CHIME_OK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+static CHIME_ERR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn chime_wav(notes: &[(f32, u32)], gain: f32) -> Vec<u8> {
+    const RATE: u32 = 22050;
+    let mut pcm: Vec<i16> = Vec::new();
+    let gap = (RATE as f32 * 0.015) as usize;
+    for &(freq, dur_ms) in notes {
+        let n = (RATE as f32 * dur_ms as f32 / 1000.0) as usize;
+        for i in 0..n {
+            // 8 ms raised-cosine attack + exponential decay — no clicks.
+            let t = i as f32 / RATE as f32;
+            let attack = ((i as f32 / (RATE as f32 * 0.008)).min(1.0) * std::f32::consts::FRAC_PI_2).sin();
+            let env = attack * (-3.0 * t / (dur_ms as f32 / 1000.0)).exp();
+            let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * gain;
+            pcm.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        pcm.extend(std::iter::repeat(0i16).take(gap));
+    }
+    // Trim the trailing gap.
+    pcm.truncate(pcm.len().saturating_sub(gap));
+    let data_len = (pcm.len() * 2) as u32;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for s in pcm {
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    w
+}
+
+/// Audible command receipt/completion cue. `ok=true` → bright ascending
+/// two-note chime; `ok=false` → low descending buzz. Non-blocking.
+pub fn chime(ok: bool) {
+    let slot = if ok { &CHIME_OK } else { &CHIME_ERR };
+    let wav = slot.get_or_init(|| {
+        chime_wav(
+            if ok {
+                &[(659.25, 90), (987.77, 160)] // E5 → B5
+            } else {
+                &[(233.08, 110), (155.56, 180)] // Bb3 → Eb3
+            },
+            0.35,
+        )
+    });
+    let bytes = wav.clone();
+    std::thread::spawn(move || {
+        let _ = play_wav(&bytes);
+    });
+}
+
 /// Speak via a spawned thread so callers don't block (mirrors Python's
 /// daemon-thread TTS).
 pub fn speak_async(text: &str) {

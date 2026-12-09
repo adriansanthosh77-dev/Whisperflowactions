@@ -783,14 +783,19 @@ fn run_command(executor: &PcExecutor, text: &str) {
         tts::speak_async("I didn't catch a command.");
         return;
     }
+    let mut all_ok = true;
     for op in &ops {
         let operation = op.operation();
         let (ok, msg) = executor.execute(op);
+        all_ok &= ok;
         eprintln!(
             "[wake] {operation}: {}",
             if ok { "ok".to_string() } else { format!("fail — {msg}") }
         );
     }
+    // Earcon instead of a spoken "Done" — ascending chime on success,
+    // low buzz if any op failed.
+    tts::chime(all_ok);
     if ops.first().map(|o| o.operation()).as_deref() == Some("chat") {
         tts::speak_async("I'm still learning that one.");
     }
