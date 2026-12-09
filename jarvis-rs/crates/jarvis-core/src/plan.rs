@@ -34,7 +34,7 @@ fn clean_app(v: &str) -> String {
 
 fn op(operation: &str, target: &str, data: OpData, confidence: f64, raw: &str) -> Op {
     let mut d = data;
-    d.insert("safety_level".into(), "safe".into());
+    d.entry("safety_level".to_string()).or_insert_with(|| "safe".into());
     Op { raw: raw.to_string(), intent_type: "pc_action".into(), app: "pc".into(),
          target: target.to_string(), data: d, confidence }
 }
@@ -358,6 +358,31 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             return vec![op("find_file", &c[1], d, 0.92, raw)];
         }
     }
+
+    // ── "open/find X file|folder|document" → open_file or find_file ──
+    // Mirrors planner.py's file_type_suffix / file_type_prefix.
+    for pat in [
+        r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(.+?)\s+(?:file|folder|document|dir|directory)$",
+        r"(?i)^(?:open|launch|show|find|search(?:\s+for)?|go\s+to)\s+(?:file|folder|document|dir|directory)\s+(.+)$",
+    ] {
+        if let Some(c) = caps(&re(pat), &t) {
+            if c.len() >= 2 {
+                let target = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+                let verb = t.split_whitespace().next().unwrap_or("").to_lowercase();
+                let operation = if matches!(verb.as_str(), "open" | "launch" | "show") {
+                    "open_file"
+                } else {
+                    "find_file"
+                };
+                let mut d = OpData::new();
+                d.insert("operation".into(), operation.into());
+                d.insert("path".into(), target.clone().into());
+                d.insert("query".into(), target.clone().into());
+                d.insert("safety_level".into(), "safe".into());
+                return vec![op(operation, &target, d, 0.98, raw)];
+            }
+        }
+    }
     let memory_triggers = ["search my memory", "search memory", "recall", "what do you know about me",
         "what do you remember", "what do you remember about me", "what have i done", "what did i do",
         "what did i do yesterday", "what did i do last week", "remember that", "what do you know"];
@@ -641,6 +666,45 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             return vec![op("desktop_type", "", d, 0.92, raw)];
         }
     }
+    // ── rename (Explorer selection) + guarded verbs ──
+    // Mirrors planner.py's rename_dual/rename_single and guarded patterns.
+    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(.+?)\s+(?:to|as|into)\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            let new_name = c[2].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+            let mut d = OpData::new();
+            d.insert("operation".into(), "rename_file".into());
+            d.insert("new_name".into(), new_name.clone().into());
+            d.insert("safety_level".into(), "confirm".into());
+            d.insert("requires_confirmation".into(), true.into());
+            return vec![op("rename_file", &new_name, d, 0.96, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(?:rename|name)\s+(?:this|it|the selected item)?\s*(?:to|as|into)\s+(.+)$"), &t) {
+        if c.len() >= 2 {
+            let new_name = c[1].trim_matches(|ch| ch == '.' || ch == ' ').to_string();
+            let mut d = OpData::new();
+            d.insert("operation".into(), "rename_file".into());
+            d.insert("new_name".into(), new_name.clone().into());
+            d.insert("safety_level".into(), "confirm".into());
+            d.insert("requires_confirmation".into(), true.into());
+            return vec![op("rename_file", &new_name, d, 0.96, raw)];
+        }
+    }
+    if let Some(c) = caps(&re(r"(?i)^(delete|kill|run command|install)\s+(.+)$"), &t) {
+        if c.len() >= 3 {
+            let verb = c[1].to_lowercase();
+            let target = c[2].trim().to_string();
+            let operation = if verb == "run command" { "shell" } else { verb.as_str() };
+            let safety = if matches!(operation, "shell" | "install") { "forbidden" } else { "confirm" };
+            let mut d = OpData::new();
+            d.insert("operation".into(), operation.into());
+            d.insert("target".into(), target.clone().into());
+            d.insert("safety_level".into(), safety.into());
+            d.insert("requires_confirmation".into(), (safety == "confirm").into());
+            return vec![op(operation, &target, d, 0.9, raw)];
+        }
+    }
+
     // screenshot variants
     if caps(&re(r"(?i)screenshot"), &t).is_some() {
         let mut d = OpData::new();

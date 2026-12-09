@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod desktop;
+pub mod files;
 pub mod native;
 pub mod reach;
 pub mod web;
@@ -222,14 +223,23 @@ impl PcExecutor {
                 adjust_brightness(delta)
             }
 
-            // ── guarded / pending ops ──
-            "delete" => json!({"ok": false, "error": {"message": "delete requires file resolution — not yet ported"}}),
-            "kill" => json!({"ok": false, "error": {"message": "kill requires process resolution — not yet ported"}}),
-            "rename_file" => json!({"ok": false, "error": {"message": "rename requires explorer selection — not yet ported"}}),
+            // ── file / process ops ──
+            "delete" => files::delete_file(
+                &op.get_str("path").or_else(|| op.get_str("file")).unwrap_or_else(|| op.target.clone()),
+            ),
+            "kill" => files::kill_process(
+                &op.get_str("process").or_else(|| op.get_str("app")).unwrap_or_else(|| op.target.clone()),
+            ),
+            "rename_file" => files::rename_file(
+                &op.get_str("new_name").unwrap_or_else(|| op.target.clone()),
+            ),
+            "screenshot" => files::screenshot(),
+            "find_file" => files::find_file(
+                &op.get_str("query").unwrap_or_else(|| op.target.clone()),
+            ),
             "shell" => json!({"ok": false, "error": {"message": "shell is forbidden"}}),
-            "screenshot" => json!({"ok": false, "error": {"message": "screenshot not yet ported"}}),
-            "find_file" | "search_memory" => {
-                json!({"ok": false, "error": {"message": "not yet ported"}})
+            "search_memory" => {
+                json!({"ok": false, "error": {"message": "memory store not yet ported"}})
             }
             "chat_reflex" => {
                 let mode = op.get_str("mode").unwrap_or_default();

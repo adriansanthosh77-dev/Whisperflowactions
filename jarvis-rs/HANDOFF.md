@@ -67,11 +67,11 @@ mic (cpal, Realtek array preferred — AM-C1 device records silence)
 - "close <app>" → desktop_press alt+f4 (added this session, parity with Python close_app_window)
 - MCP server tools: jarvis_run/jarvis_plan/jarvis_execute/jarvis_status via rmcp stdio
 - Phrase regression: ~345 extracted phrases, 220 clean + artifacts; bare app names now launch
+- File/process ops ported (exec/files.rs): find_file (SAFE_DIRS search + open), delete (safe-dir guarded), kill (taskkill /F /IM), rename_file (Explorer selection via Shell.Application COM), screenshot (System.Drawing → data/screenshots/). Planner emits them via file_type_*/rename_*/guarded patterns; op() now preserves explicit safety_level (was resetting to "safe")
 
 ## Known gaps / next work
 
-- `delete`/`kill`/`rename_file`/`screenshot`/`find_file` executor ops stubbed "not yet ported"
-- `reminder` parses but doesn't schedule; `chat` returns placeholder; teach mode / learned workflows / memory unported
+- `search_memory` stubbed — needs memory store port; `reminder` parses but doesn't schedule; `chat` returns placeholder; teach mode / learned workflows / memory unported
 - LLM tier just activated — needs real-world tuning of PLANNER_PROMPT (currently simplified vs Python's full prompt in core/planner.py)
 - int8 ASR still occasionally mishears rare words; fp32 unified pack (2.4GB) available if needed
 - Ollama must be running (`ollama serve`) for Tier 2; consider auto-start or documenting

@@ -18,7 +18,7 @@ INTENTS and how to use them:
   media: volume_up, volume_down, mute, media_play_pause, media_next, media_previous
   system: lock_pc, open_task_manager, empty_recycle_bin, get_current_time, get_battery_status, brightness_up, brightness_down, break_timer, open_settings
   desktop: desktop_press (data.app="<app>", data.key="alt+f4"), desktop_launch (data.app="<app>")
-  files: open_file (data.path="..."), open_desktop, open_downloads, open_documents, open_pictures
+  files: open_file (data.path="..."), find_file (data.query="..."), delete (data.path="...", safety_level="confirm"), kill (data.process="...", safety_level="confirm"), rename_file (data.new_name="...", safety_level="confirm"), screenshot, open_desktop, open_downloads, open_documents, open_pictures
 - {"intent":"chat","data":{"text":"<short spoken answer>"}} — questions, conversation, jokes, and anything no action can execute (e.g. ordering food → explain you can't, offer to search instead).
 - {"intent":"summarize","data":{}} — summarize current page.
 - Break multi-step commands into multiple array elements, in order.
