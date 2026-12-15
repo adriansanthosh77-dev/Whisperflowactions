@@ -80,6 +80,12 @@ fn plan_plain_tiered(text: &str) -> (&'static str, Vec<Op>) {
     if !ops.is_empty() {
         return ("fast", ops);
     }
+    // Learned fuzzy reflexes: paraphrases of previously-successful slow-path
+    // commands replay before paying for intent/LLM. Sits after fast_plan so
+    // cheap commands never touch the embedder.
+    if let Some(ops) = reflex::lookup_fuzzy(text) {
+        return ("reflex", ops);
+    }
     // Tier 2: embedding intent match (~50 ms, catches rephrasings).
     // JARVIS_NO_INTENT=1 skips it (e.g. when the cloud planner is the
     // primary and you want to skip the fastembed model load).

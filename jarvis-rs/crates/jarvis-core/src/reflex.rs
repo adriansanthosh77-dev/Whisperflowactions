@@ -100,37 +100,70 @@ fn replayable(ops: &[Op]) -> bool {
         })
 }
 
-/// Look up a previously learned plan. Exact normalized match first; on a
-/// miss, cosine-match stored embeddings when fuzzy reflexes are enabled
-/// (`JARVIS_REFLEX_FUZZY=0` disables, `JARVIS_REFLEX_THRESHOLD` sets the
-/// floor, default 0.80). Hits are counted in memory; the file is rewritten
-/// on `record` (lookup-hit flushes are debounced by design).
+/// Look up a previously learned plan by exact normalized phrase. Cheap —
+/// no embedder involved, safe to run before every planning tier.
+/// Hits are counted in memory; the file is rewritten on `record`.
 pub fn lookup(text: &str) -> Option<Vec<Op>> {
     let phrase = normalize(text);
     if phrase.is_empty() {
         return None;
     }
-    let fuzzy_on = std::env::var("JARVIS_REFLEX_FUZZY")
-        .map(|v| v != "0")
-        .unwrap_or(true);
     let mut guard = store().lock().unwrap();
-    if let Some(e) = guard.entries.iter_mut().find(|e| e.phrase == phrase) {
-        e.hits += 1;
-        let ops = e.ops.clone();
-        if e.hits % 25 == 0 {
-            save(&guard);
-        }
-        return Some(ops);
+    let idx = guard.entries.iter().position(|e| e.phrase == phrase)?;
+    guard.entries[idx].hits += 1;
+    let ops = guard.entries[idx].ops.clone();
+    if guard.entries[idx].hits % 25 == 0 {
+        save(&guard);
     }
-    if !fuzzy_on || guard.entries.is_empty() {
+    Some(ops)
+}
+
+/// Fuzzy lookup: cosine-match the query embedding against stored entry
+/// embeddings. Called from the cascade *after* fast_plan so cheap commands
+/// never touch the embedder; commands that reach it would pay the same
+/// cold model load at the intent tier anyway.
+/// `JARVIS_REFLEX_FUZZY=0` disables; `JARVIS_REFLEX_THRESHOLD` sets the
+/// floor (default 0.80).
+pub fn lookup_fuzzy(text: &str) -> Option<Vec<Op>> {
+    if std::env::var("JARVIS_REFLEX_FUZZY")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+    {
         return None;
     }
-    // Fuzzy path: embed the query once, then scan stored embeddings.
+    // Deliberately NOT gated on embedder_ready(): the intent tier right
+    // behind us pays the same cold model load anyway, so skipping fuzzy on
+    // a cold engine just guarantees a miss. embed_text() initializes
+    // lazily; if init fails it returns None and we fall through.
+    let phrase = normalize(text);
+    if phrase.is_empty() {
+        return None;
+    }
     let q = crate::intent::embed_text(&phrase, true)?;
     let threshold: f32 = std::env::var("JARVIS_REFLEX_THRESHOLD")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.80);
+    let mut guard = store().lock().unwrap();
+    // Backfill embeddings for entries recorded before the embedder was warm
+    // (or before fuzzy matching existed). Capped per call so a large cold
+    // store can't stall the planner; leftovers fill in on later lookups.
+    const BACKFILL_PER_CALL: usize = 20;
+    let mut backfilled = 0usize;
+    for e in guard.entries.iter_mut() {
+        if backfilled >= BACKFILL_PER_CALL {
+            break;
+        }
+        if e.embedding.is_none() {
+            if let Some(v) = crate::intent::embed_text(&e.phrase, false) {
+                e.embedding = Some(v);
+                backfilled += 1;
+            }
+        }
+    }
+    if backfilled > 0 {
+        save(&guard);
+    }
     let mut best: Option<(usize, f32)> = None;
     for (i, e) in guard.entries.iter().enumerate() {
         let Some(v) = &e.embedding else { continue };
@@ -172,7 +205,11 @@ pub fn record(text: &str, ops: &[Op], tier: &str) {
     let fuzzy_on = std::env::var("JARVIS_REFLEX_FUZZY")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let embedding = if fuzzy_on {
+    // Only embed when the engine is already warm — record() runs on the
+    // wake thread and a cold embedder init would stall the loop for ~a
+    // minute on CPU. Entries recorded cold simply lack embeddings until a
+    // later record refreshes them.
+    let embedding = if fuzzy_on && crate::intent::embedder_ready() {
         crate::intent::embed_text(&phrase, false)
     } else {
         None

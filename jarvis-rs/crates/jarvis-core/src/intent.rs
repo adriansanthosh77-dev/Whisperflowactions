@@ -188,6 +188,12 @@ pub fn match_intent(raw: &str) -> Option<(String, f64)> {
     Some((id, score as f64))
 }
 
+/// True once the embedder engine has been initialized — lets callers skip
+/// work that would otherwise pay the (expensive) cold model load.
+pub(crate) fn embedder_ready() -> bool {
+    ENGINE.get().is_some_and(|e| e.is_some())
+}
+
 /// Embed one text with the shared engine (L2-normalized). `for_query` picks
 /// the query-side prefix for asymmetric models; stored-side texts (reflex
 /// phrases, exemplars) use the passage prefix. Returns None when disabled
