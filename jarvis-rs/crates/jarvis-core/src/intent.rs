@@ -32,6 +32,7 @@ struct Engine {
     /// Prompt prefix the model expects on queries (BGE/E5 are asymmetric
     /// retrieval models — queries and passages embed differently).
     query_prefix: &'static str,
+    passage_prefix: &'static str,
 }
 
 static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
@@ -114,12 +115,13 @@ fn engine() -> Option<&'static Engine> {
                 owners,
                 intents,
                 query_prefix,
+                passage_prefix,
             })
         })
         .as_ref()
 }
 
-fn normalize(v: &[f32]) -> Vec<f32> {
+pub(crate) fn normalize(v: &[f32]) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n == 0.0 {
         return v.to_vec();
@@ -127,7 +129,7 @@ fn normalize(v: &[f32]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
@@ -184,6 +186,39 @@ pub fn match_intent(raw: &str) -> Option<(String, f64)> {
     }
     let id = eng.intents[eng.owners[idx]].id.clone();
     Some((id, score as f64))
+}
+
+/// Embed one text with the shared engine (L2-normalized). `for_query` picks
+/// the query-side prefix for asymmetric models; stored-side texts (reflex
+/// phrases, exemplars) use the passage prefix. Returns None when disabled
+/// or the engine is unavailable.
+pub(crate) fn embed_text(text: &str, for_query: bool) -> Option<Vec<f32>> {
+    if std::env::var("JARVIS_INTENT")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let eng = engine()?;
+    let prefix = if for_query {
+        eng.query_prefix
+    } else {
+        eng.passage_prefix
+    };
+    let t = crate::plan::normalize(text);
+    if t.is_empty() {
+        return None;
+    }
+    let qtext = format!("{prefix}{t}");
+    let v = eng
+        .embedder
+        .lock()
+        .ok()?
+        .embed([qtext.as_str()], None)
+        .ok()?
+        .into_iter()
+        .next()?;
+    Some(normalize(&v))
 }
 
 fn op_with(id: &str, data: OpData, raw: &str, confidence: f64) -> Option<Op> {

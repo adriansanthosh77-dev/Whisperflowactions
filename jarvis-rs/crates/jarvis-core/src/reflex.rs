@@ -21,6 +21,10 @@ struct Entry {
     ops: Vec<Op>,
     hits: u64,
     learned_tier: String,
+    /// Semantic embedding for fuzzy matching — absent in stores written
+    /// before fuzzy reflexes existed (serde default keeps them loadable).
+    #[serde(default)]
+    embedding: Option<Vec<f32>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -96,18 +100,60 @@ fn replayable(ops: &[Op]) -> bool {
         })
 }
 
-/// Look up a previously learned plan. Hits are counted in memory; the file
-/// is rewritten on `record` (lookup-hit flushes are debounced by design).
+/// Look up a previously learned plan. Exact normalized match first; on a
+/// miss, cosine-match stored embeddings when fuzzy reflexes are enabled
+/// (`JARVIS_REFLEX_FUZZY=0` disables, `JARVIS_REFLEX_THRESHOLD` sets the
+/// floor, default 0.80). Hits are counted in memory; the file is rewritten
+/// on `record` (lookup-hit flushes are debounced by design).
 pub fn lookup(text: &str) -> Option<Vec<Op>> {
     let phrase = normalize(text);
     if phrase.is_empty() {
         return None;
     }
+    let fuzzy_on = std::env::var("JARVIS_REFLEX_FUZZY")
+        .map(|v| v != "0")
+        .unwrap_or(true);
     let mut guard = store().lock().unwrap();
-    let idx = guard.entries.iter().position(|e| e.phrase == phrase)?;
-    guard.entries[idx].hits += 1;
-    let ops = guard.entries[idx].ops.clone();
-    if guard.entries[idx].hits % 25 == 0 {
+    if let Some(e) = guard.entries.iter_mut().find(|e| e.phrase == phrase) {
+        e.hits += 1;
+        let ops = e.ops.clone();
+        if e.hits % 25 == 0 {
+            save(&guard);
+        }
+        return Some(ops);
+    }
+    if !fuzzy_on || guard.entries.is_empty() {
+        return None;
+    }
+    // Fuzzy path: embed the query once, then scan stored embeddings.
+    let q = crate::intent::embed_text(&phrase, true)?;
+    let threshold: f32 = std::env::var("JARVIS_REFLEX_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.80);
+    let mut best: Option<(usize, f32)> = None;
+    for (i, e) in guard.entries.iter().enumerate() {
+        let Some(v) = &e.embedding else { continue };
+        if v.len() != q.len() {
+            continue; // stored under a different embedding model
+        }
+        let s = crate::intent::cosine(&q, v);
+        if best.map(|(_, bs)| s > bs).unwrap_or(true) {
+            best = Some((i, s));
+        }
+    }
+    let (idx, score) = best?;
+    if score < threshold {
+        return None;
+    }
+    let e = &mut guard.entries[idx];
+    e.hits += 1;
+    eprintln!(
+        "[reflex] fuzzy hit '{}' ~ '{}' sim={score:.2}",
+        phrase, e.phrase
+    );
+    let ops = e.ops.clone();
+    if e.hits % 25 == 0 {
         save(&guard);
     }
     Some(ops)
@@ -120,15 +166,30 @@ pub fn record(text: &str, ops: &[Op], tier: &str) {
         return;
     }
     let mut guard = store().lock().unwrap();
+    // Embed on the passage side so lookups match intent exemplar semantics.
+    // Skip entirely when fuzzy matching is disabled — no point paying the
+    // embedder cost for vectors nothing will read.
+    let fuzzy_on = std::env::var("JARVIS_REFLEX_FUZZY")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let embedding = if fuzzy_on {
+        crate::intent::embed_text(&phrase, false)
+    } else {
+        None
+    };
     if let Some(e) = guard.entries.iter_mut().find(|e| e.phrase == phrase) {
         e.ops = ops.to_vec();
         e.learned_tier = tier.to_string();
+        if embedding.is_some() {
+            e.embedding = embedding;
+        }
     } else {
         guard.entries.push(Entry {
             phrase,
             ops: ops.to_vec(),
             hits: 0,
             learned_tier: tier.to_string(),
+            embedding,
         });
         if guard.entries.len() > MAX_ENTRIES {
             // Evict the least-used entries.
