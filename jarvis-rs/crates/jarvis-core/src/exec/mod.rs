@@ -326,7 +326,17 @@ impl PcExecutor {
             "chat_reflex" => {
                 let mode = op.get_str("mode").unwrap_or_default();
                 let text = op.get_str("text").unwrap_or_else(|| op.target.clone());
-                json!({"ok": true, "message": text, "data": {"mode": mode}})
+                // No canned text (e.g. intent-tier "chat" ops carry the raw
+                // utterance as `topic`) — generate a real reply.
+                let message = if !text.is_empty() {
+                    text
+                } else {
+                    let topic = op.get_str("topic").unwrap_or_default();
+                    crate::llm::chat_reply(&topic).unwrap_or_else(|| {
+                        "I'm not sure how to answer that.".to_string()
+                    })
+                };
+                json!({"ok": true, "message": message, "data": {"mode": mode}})
             }
             "dictation_mode" => {
                 let action = op.get_str("operation").unwrap_or_default();
@@ -344,8 +354,12 @@ impl PcExecutor {
                 if !text.is_empty() {
                     json!({"ok": true, "message": text})
                 } else {
+                    // Topic-only chat (greetings, stories, identity) —
+                    // generate a real reply instead of a placeholder.
                     let topic = op.get_str("topic").unwrap_or_default();
-                    json!({"ok": true, "message": format!("Chat topic: {topic} (LLM backend pending).")})
+                    let reply = crate::llm::chat_reply(&topic)
+                        .unwrap_or_else(|| format!("Chat topic: {topic}."));
+                    json!({"ok": true, "message": reply})
                 }
             }
 

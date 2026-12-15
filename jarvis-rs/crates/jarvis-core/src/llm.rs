@@ -289,23 +289,27 @@ fn finalize(mut op: Op, confidence: f64, raw: &str) -> Option<Op> {
 }
 
 /// Raw Ollama chat completion. Returns the assistant text, None on failure.
-fn ollama_content(system: &str, user: &str) -> Option<String> {
+/// `json` constrains output to JSON (planner/agent parses need it); pass
+/// false for free-text replies.
+fn ollama_content(system: &str, user: &str, json: bool) -> Option<String> {
     if !ollama_online() {
         return None;
     }
     let model = resolve_model()?;
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
         "stream": false,
-        "format": "json",
         "think": false,
         "keep_alive": "10m",
         "options": {"temperature": 0.0, "num_predict": 512, "num_ctx": 4096, "num_thread": 4},
     });
+    if json {
+        payload["format"] = json!("json");
+    }
     let url = format!("{}/api/chat", ollama_base());
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(60))
@@ -338,7 +342,7 @@ fn ollama_content(system: &str, user: &str) -> Option<String> {
 
 /// Call Ollama and parse the step array. Returns empty on any failure.
 fn ask_ollama(user: &str, raw: &str) -> Vec<Op> {
-    let Some(content) = ollama_content(PLANNER_PROMPT, user) else {
+    let Some(content) = ollama_content(PLANNER_PROMPT, user, true) else {
         return vec![];
     };
     let steps = extract_json_array(&content);
@@ -528,8 +532,9 @@ pub fn agent_next(goal: &str, history: &str) -> AgentReply {
     let content = match env::var("JARVIS_LLM_CLOUD").map(|v| v != "0").unwrap_or(true)
         && env::var("GROQ_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false)
     {
-        true => groq_content(&system, &user).or_else(|| ollama_content(&system, &user)),
-        false => ollama_content(&system, &user),
+        true => groq_content(&system, &user)
+            .or_else(|| ollama_content(&system, &user, true)),
+        false => ollama_content(&system, &user, true),
     };
     let Some(content) = content else {
         eprintln!("[agent] planner unavailable");
@@ -572,6 +577,23 @@ pub fn agent_next(goal: &str, history: &str) -> AgentReply {
     }
     eprintln!("[agent] unparseable reply: {}", &content[..content.len().min(160)]);
     AgentReply::Failed
+}
+
+/// Conversational reply for chat ops that carry no canned text (greetings,
+/// jokes, questions routed through the intent tier). Groq first, local
+/// Ollama fallback; plain text, no planner JSON.
+pub fn chat_reply(prompt: &str) -> Option<String> {
+    const SYSTEM: &str = "You are Jarvis, a concise voice assistant on the user's \
+        PC. Answer in one or two short spoken sentences. No markdown, no lists, \
+        no preamble.";
+    let p = prompt.trim();
+    if p.is_empty() {
+        return None;
+    }
+    groq_content(SYSTEM, p)
+        .or_else(|| ollama_content(SYSTEM, p, false))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn correction_message(text: &str, error: &str) -> String {

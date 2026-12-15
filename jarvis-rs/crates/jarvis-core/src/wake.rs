@@ -1075,7 +1075,9 @@ impl CommandWorker {
         for due in crate::memory::due_reminders() {
             tts::speak_async(&format!("Reminder: {due}"));
         }
+        let plan_t0 = Instant::now();
         let (tier, planned) = crate::plan_with_tier(text);
+        let plan_ms = plan_t0.elapsed().as_secs_f32() * 1000.0;
         if planned.is_empty() {
             tts::speak_async("I didn't catch a command.");
             self.last_ops.clear();
@@ -1121,13 +1123,37 @@ impl CommandWorker {
                 .collect::<Vec<_>>()
                 .join("|")
         );
+        // Ops whose message is an answer worth speaking (vs. an action
+        // confirmation that only needs the chime).
+        const INFO_OPS: &[&str] = &[
+            "chat",
+            "chat_reflex",
+            "agent_task",
+            "get_current_time",
+            "get_current_date",
+            "get_current_user",
+            "search_memory",
+            "web_state",
+            "web_extract",
+            "web_read",
+            "desktop_status",
+            "reach_read_url",
+        ];
         let mut all_ok = true;
+        let mut reply: Option<String> = None;
+        let exec_t0 = Instant::now();
         for op in &ops {
             let operation = op.operation();
+            let op_t0 = Instant::now();
             let (ok, msg) = self.executor.execute(op);
+            let op_ms = op_t0.elapsed().as_secs_f32() * 1000.0;
             all_ok &= ok;
+            if ok && INFO_OPS.contains(&operation.as_str()) {
+                reply = Some(msg.chars().take(400).collect());
+            }
             eprintln!(
-                "[wake] {operation}: {}",
+                "[wake] {operation} ({}ms): {}",
+                op_ms as u64,
                 if ok {
                     "ok".to_string()
                 } else {
@@ -1135,15 +1161,21 @@ impl CommandWorker {
                 }
             );
         }
+        eprintln!(
+            "[wake] done tier={tier} plan={plan_ms:.0}ms exec={:.0}ms",
+            exec_t0.elapsed().as_secs_f32() * 1000.0
+        );
         // Learn: promote successful slow-path plans into reflexes so the
         // next occurrence replays instantly.
         if all_ok && crate::reflex::is_learnable(tier) {
             crate::reflex::record(text, &planned, tier);
         }
-        // Earcon instead of a spoken "Done" — ascending chime on success,
-        // low buzz if any op failed.
+        // Earcon on completion; informational ops also get their answer
+        // spoken (previously the daemon never spoke results at all).
         tts::chime(all_ok);
-        if is_chat {
+        if let Some(r) = reply {
+            tts::speak_async(&r);
+        } else if is_chat {
             tts::speak_async("I'm still learning that one.");
         }
         let last_launch_op = ops.iter().rev().find(|o| o.operation() == "launch_app");

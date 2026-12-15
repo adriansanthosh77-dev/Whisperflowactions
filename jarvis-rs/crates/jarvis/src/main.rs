@@ -275,14 +275,20 @@ fn main() {
 
     // Default: natural-language command.
     let text = args.join(" ");
+    let plan_t0 = std::time::Instant::now();
     let (tier, ops) = jarvis_core::plan_with_tier(&text);
+    let plan_ms = plan_t0.elapsed().as_secs_f32() * 1000.0;
+    eprintln!("[cli] tier={tier} plan={plan_ms:.0}ms");
     if ops.is_empty() {
         println!("No plan could be produced for that command.");
         std::process::exit(3);
     }
     let mut failed = false;
+    let exec_t0 = std::time::Instant::now();
     for op in &ops {
+        let op_t0 = std::time::Instant::now();
         let (ok, msg) = executor.execute(op);
+        let op_ms = op_t0.elapsed().as_secs_f32() * 1000.0;
         println!(
             "{}",
             if ok {
@@ -291,8 +297,10 @@ fn main() {
                 format!("FAIL: {msg}")
             }
         );
+        eprintln!("[cli] {} {:.0}ms", op.operation(), op_ms);
         failed |= !ok;
     }
+    eprintln!("[cli] exec={:.0}ms", exec_t0.elapsed().as_secs_f32() * 1000.0);
     if !failed && jarvis_core::reflex::is_learnable(tier) {
         jarvis_core::reflex::record(&text, &ops, tier);
     }
