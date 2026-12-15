@@ -1,7 +1,7 @@
 //! agent-reach + hex wrappers — media transcription, platform reads, meetings.
 //! Mirrors executors/agent_reach_executor.py.
 
-use super::cli::{last_json, resolve, run, DEFAULT_TIMEOUT};
+use super::cli::{last_json, resolve, run};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -51,7 +51,10 @@ fn resolve_hex() -> Option<String> {
 impl Reach {
     pub fn new() -> Self {
         Self {
-            reach: resolve("AGENT_REACH_BIN", &["agent-reach", "agent-reach.cmd", "agent-reach.exe"]),
+            reach: resolve(
+                "AGENT_REACH_BIN",
+                &["agent-reach", "agent-reach.cmd", "agent-reach.exe"],
+            ),
             bili: resolve("BILI_BIN", &["bili", "bili.cmd", "bili.exe"]),
             ytdlp: resolve("YT_DLP_BIN", &["yt-dlp", "yt-dlp.exe"]),
             hex: resolve_hex(),
@@ -98,7 +101,11 @@ impl Reach {
         let Some(h) = &self.hex else {
             return json!({"ok": false, "error": {"message": "hex not installed"}});
         };
-        self.run_bin(&Some(h.clone()), &["status", "--json"], Duration::from_secs(15))
+        self.run_bin(
+            &Some(h.clone()),
+            &["status", "--json"],
+            Duration::from_secs(15),
+        )
     }
 
     /// hex dictation start|stop|toggle|cancel [--raw]; auto `hex start` on demand.
@@ -132,7 +139,13 @@ impl Reach {
         let args: Vec<String> = if query.is_empty() {
             vec!["meetings".into(), "list".into()]
         } else {
-            vec!["meetings".into(), "search".into(), query.to_string(), "--limit".into(), limit.to_string()]
+            vec![
+                "meetings".into(),
+                "search".into(),
+                query.to_string(),
+                "--limit".into(),
+                limit.to_string(),
+            ]
         };
         let argrefs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         self.run_bin(&Some(h.clone()), &argrefs, Duration::from_secs(30))
@@ -148,7 +161,11 @@ impl Reach {
         // Local file -> hex first (Parakeet, no key), then agent-reach.
         if PathBuf::from(source).is_file() {
             if let Some(h) = &self.hex {
-                let env = self.run_bin(&Some(h.clone()), &["transcribe", source], Duration::from_secs(600));
+                let env = self.run_bin(
+                    &Some(h.clone()),
+                    &["transcribe", source],
+                    Duration::from_secs(600),
+                );
                 let ok = env.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
                     return env;
@@ -158,21 +175,33 @@ impl Reach {
         if self.reach.is_none() {
             return json!({"ok": false, "error": {"message": "agent-reach not installed and hex unavailable"}});
         }
-        self.run_bin(&self.reach, &["transcribe", source], Duration::from_secs(600))
+        self.run_bin(
+            &self.reach,
+            &["transcribe", source],
+            Duration::from_secs(600),
+        )
     }
 
     pub fn video_info(&self, url: &str) -> Value {
         if self.reach.is_none() {
             return json!({"ok": false, "error": {"message": "agent-reach not installed"}});
         }
-        self.run_bin(&self.reach, &["youtube", "info", url], Duration::from_secs(60))
+        self.run_bin(
+            &self.reach,
+            &["youtube", "info", url],
+            Duration::from_secs(60),
+        )
     }
 
     pub fn subtitles(&self, url: &str) -> Value {
         if self.reach.is_none() {
             return json!({"ok": false, "error": {"message": "agent-reach not installed"}});
         }
-        self.run_bin(&self.reach, &["youtube", "subtitles", url], Duration::from_secs(120))
+        self.run_bin(
+            &self.reach,
+            &["youtube", "subtitles", url],
+            Duration::from_secs(120),
+        )
     }
 
     pub fn read_url(&self, url: &str) -> Value {
@@ -186,6 +215,10 @@ impl Reach {
         if self.bili.is_none() {
             return json!({"ok": false, "error": {"message": "bili not installed"}});
         }
-        self.run_bin(&self.bili, &["search", query, "--type", "video", "--count", "5"], Duration::from_secs(60))
+        self.run_bin(
+            &self.bili,
+            &["search", query, "--type", "video", "--count", "5"],
+            Duration::from_secs(60),
+        )
     }
 }

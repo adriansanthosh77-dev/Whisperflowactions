@@ -18,7 +18,9 @@ pub struct Native {
 
 impl Native {
     pub fn new() -> Self {
-        Self { enigo: Enigo::new(&Settings::default()).expect("enigo init") }
+        Self {
+            enigo: Enigo::new(&Settings::default()).expect("enigo init"),
+        }
     }
 
     // ── input ─────────────────────────────────────────────────────────
@@ -40,9 +42,18 @@ impl Native {
             "pageup" => Key::PageUp,
             "pagedown" => Key::PageDown,
             "insert" => Key::Insert,
-            "f1" => Key::F1, "f2" => Key::F2, "f3" => Key::F3, "f4" => Key::F4,
-            "f5" => Key::F5, "f6" => Key::F6, "f7" => Key::F7, "f8" => Key::F8,
-            "f9" => Key::F9, "f10" => Key::F10, "f11" => Key::F11, "f12" => Key::F12,
+            "f1" => Key::F1,
+            "f2" => Key::F2,
+            "f3" => Key::F3,
+            "f4" => Key::F4,
+            "f5" => Key::F5,
+            "f6" => Key::F6,
+            "f7" => Key::F7,
+            "f8" => Key::F8,
+            "f9" => Key::F9,
+            "f10" => Key::F10,
+            "f11" => Key::F11,
+            "f12" => Key::F12,
             "ctrl" | "control" => Key::Control,
             "shift" => Key::Shift,
             "alt" => Key::Alt,
@@ -172,11 +183,10 @@ impl Native {
         if target.is_empty() {
             return json!({"ok": false, "error": {"message": "no app specified"}});
         }
-        let out = super::cli::run(
+        let out = super::cli::run_quiet(
             "cmd",
-            &["/c", "start", "", target],
+            &["/c", "start", "", "/b", target],
             Duration::from_secs(10),
-            None,
         );
         if out.code == Some(0) || out.code.is_none() {
             json!({"ok": true, "message": format!("Launched {target}.")})
@@ -235,12 +245,16 @@ impl Native {
 
     pub fn ip(&self) -> Value {
         let out = Command::new("ipconfig").output().ok();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        let text = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
         // First IPv4 after an adapter line.
         let mut last_adapter = String::new();
         for line in text.lines() {
             let l = line.trim();
-            if l.is_empty() { continue; }
+            if l.is_empty() {
+                continue;
+            }
             if !l.starts_with("IPv4") && !l.contains(':') == false && l.ends_with(':') {
                 last_adapter = l.trim_end_matches(':').to_string();
             }
@@ -280,7 +294,11 @@ fn chrono_lite() -> String {
 
 fn chrono_lite_date() -> String {
     Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Get-Date -Format 'dddd, MMMM d, yyyy'"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-Date -Format 'dddd, MMMM d, yyyy'",
+        ])
         .creation_flags(0x0800_0000)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

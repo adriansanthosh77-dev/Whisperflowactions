@@ -1,6 +1,7 @@
 //! PC executor — dispatches ops to native controls or CLI backends.
 //! Mirrors executors/pc_executor.py's execute() contract.
 
+pub mod cdp;
 pub mod cli;
 pub mod desktop;
 pub mod files;
@@ -18,7 +19,7 @@ const CONFIRM: &[&str] = &["delete", "kill", "rename_file"];
 pub struct PcExecutor {
     native: Mutex<native::Native>,
     desktop: desktop::AgentDesktop,
-    web: web::OpenCli,
+    web: web::Web,
     reach: reach::Reach,
 }
 
@@ -27,7 +28,7 @@ impl PcExecutor {
         Self {
             native: Mutex::new(native::Native::new()),
             desktop: desktop::AgentDesktop::new(),
-            web: web::OpenCli::new(),
+            web: web::Web::new(),
             reach: reach::Reach::new(),
         }
     }
@@ -40,7 +41,10 @@ impl PcExecutor {
             return (false, format!("Refused forbidden PC action: {operation}"));
         }
         if CONFIRM.contains(&operation.as_str()) && safety != "confirm" {
-            return (false, format!("Refused guarded PC action without confirmation policy: {operation}"));
+            return (
+                false,
+                format!("Refused guarded PC action without confirmation policy: {operation}"),
+            );
         }
 
         match self.dispatch(op, &operation) {
@@ -54,6 +58,15 @@ impl PcExecutor {
     }
 
     fn dispatch(&self, op: &Op, operation: &str) -> Result<Value, String> {
+        // agent_task runs a nested execute() loop — it must NOT hold the
+        // native mutex, or the inner dispatch deadlocks on it.
+        if operation == "agent_task" {
+            let goal = op
+                .get_str("goal")
+                .or_else(|| op.get_str("task"))
+                .unwrap_or_else(|| op.target.clone());
+            return Ok(self.run_agent(&goal));
+        }
         let mut nat = self.native.lock().unwrap();
         Ok(match operation {
             // ── native input ──
@@ -62,15 +75,32 @@ impl PcExecutor {
                 if text.is_empty() {
                     return Ok(json!({"ok": false, "error": {"message": "No text to type."}}));
                 }
-                match nat.type_text(&text) {
-                    Ok(()) => json!({"ok": true, "message": format!("Typed: {}", truncate(&text, 60))}),
-                    Err(e) => json!({"ok": false, "error": {"message": e}}),
+                let app = op.get_str("app").unwrap_or_default();
+                if !app.is_empty() {
+                    // Target-bound type: find the app's text field and set it
+                    // semantically. If the app/field is gone, fail — never fall
+                    // through to the foreground window (Hermes/other).
+                    self.desktop.type_into_app(&app, &text)
+                } else {
+                    match nat.type_text(&text) {
+                        Ok(()) => {
+                            json!({"ok": true, "message": format!("Typed: {}", truncate(&text, 60))})
+                        }
+                        Err(e) => json!({"ok": false, "error": {"message": e}}),
+                    }
                 }
             }
             "press" => nat.press(&op.get_str("key").unwrap_or_else(|| op.target.clone())),
             "hotkey" => {
-                let keys: Vec<String> = op.data.get("keys").and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                let keys: Vec<String> = op
+                    .data
+                    .get("keys")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 nat.hotkey(&keys)
             }
@@ -85,7 +115,11 @@ impl PcExecutor {
                 // url present → open in default browser (Python webbrowser.open).
                 if let Some(url) = op.get_str("url") {
                     if !url.is_empty() {
-                        let u = if url.starts_with("http") { url } else { format!("https://{url}") };
+                        let u = if url.starts_with("http") {
+                            url
+                        } else {
+                            format!("https://{url}")
+                        };
                         return Ok(nat.launch_app(&u));
                     }
                 }
@@ -151,9 +185,6 @@ impl PcExecutor {
             "cut" => nat.hotkey(&["ctrl".into(), "x".into()]),
             "indent" => nat.press("tab"),
             "outdent" => nat.hotkey(&["shift".into(), "tab".into()]),
-            "text_strikethrough" | "text_highlight" | "insert_bullet_list" | "insert_numbered_list" => {
-                json!({"ok": false, "error": {"message": "no standard hotkey — app-specific formatting not yet ported"}})
-            }
             "open_task_manager" => nat.hotkey(&["ctrl".into(), "shift".into(), "escape".into()]),
             "lock_pc" => nat.hotkey(&["win".into(), "l".into()]),
             "scroll_down" | "page_down" => nat.press("pagedown"),
@@ -162,7 +193,10 @@ impl PcExecutor {
             "go_to_bottom" => nat.press("end"),
             "fullscreen" => nat.press("f11"),
             "find_on_page" => {
-                let q = op.get_str("query").or_else(|| op.get_str("text")).unwrap_or_else(|| op.target.clone());
+                let q = op
+                    .get_str("query")
+                    .or_else(|| op.get_str("text"))
+                    .unwrap_or_else(|| op.target.clone());
                 nat.hotkey(&["ctrl".into(), "f".into()]);
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 match nat.type_text(&q) {
@@ -208,7 +242,7 @@ impl PcExecutor {
             "get_ip_address" => nat.ip(),
             "get_screen_resolution" => nat.resolution(),
             "get_system_health" => nat.health(),
-            "empty_recycle_bin" => nat.launch_app("shell:RecycleBinFolder"),
+            "empty_recycle_bin" => files::empty_recycle_bin(),
             "toggle_night_light" => nat.launch_app("ms-settings:nightlight"),
             "toggle_focus_assist" => nat.launch_app("ms-settings:quietmomentshome"),
             "break_timer" => {
@@ -217,34 +251,77 @@ impl PcExecutor {
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_secs(300));
                     let script = "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('Break time! Take a moment to rest your eyes.')";
-                    let _ = cli::run("powershell", &["-NoProfile", "-Command", script], std::time::Duration::from_secs(30), None);
+                    let _ = cli::run(
+                        "powershell",
+                        &["-NoProfile", "-Command", script],
+                        std::time::Duration::from_secs(30),
+                        None,
+                    );
                 });
                 json!({"ok": true, "message": "I'll remind you to take a break in 5 minutes."})
             }
 
             // ── brightness (WMI) ──
             "brightness_up" | "brightness_down" => {
-                let delta = if operation == "brightness_up" { 10 } else { -10 };
+                let delta = if operation == "brightness_up" {
+                    10
+                } else {
+                    -10
+                };
                 adjust_brightness(delta)
             }
 
             // ── file / process ops ──
             "delete" => files::delete_file(
-                &op.get_str("path").or_else(|| op.get_str("file")).unwrap_or_else(|| op.target.clone()),
+                &op.get_str("path")
+                    .or_else(|| op.get_str("file"))
+                    .unwrap_or_else(|| op.target.clone()),
             ),
             "kill" => files::kill_process(
-                &op.get_str("process").or_else(|| op.get_str("app")).unwrap_or_else(|| op.target.clone()),
+                &op.get_str("process")
+                    .or_else(|| op.get_str("app"))
+                    .unwrap_or_else(|| op.target.clone()),
             ),
-            "rename_file" => files::rename_file(
-                &op.get_str("new_name").unwrap_or_else(|| op.target.clone()),
+            "rename_file" => {
+                files::rename_file(&op.get_str("new_name").unwrap_or_else(|| op.target.clone()))
+            }
+            // "close <app/site>" — process close, or browser-tab close when
+            // the name matches a window title (e.g. "close youtube").
+            "close_app" => files::close_app(
+                &op.get_str("app")
+                    .or_else(|| op.get_str("process"))
+                    .unwrap_or_else(|| op.target.clone()),
             ),
+            // Page formatting has no standard hotkey — drive it through the
+            // opencli DOM session (execCommand) when one is attached.
+            "text_strikethrough"
+            | "text_highlight"
+            | "insert_bullet_list"
+            | "insert_numbered_list" => {
+                let js = match operation {
+                    "text_strikethrough" => "document.execCommand('strikeThrough',false,null)",
+                    "text_highlight" => "document.execCommand('hiliteColor',false,'yellow')",
+                    "insert_bullet_list" => {
+                        "document.execCommand('insertUnorderedList',false,null)"
+                    }
+                    _ => "document.execCommand('insertOrderedList',false,null)",
+                };
+                self.web.cmd(&["eval", js])
+            }
             "screenshot" => files::screenshot(),
-            "find_file" => files::find_file(
-                &op.get_str("query").unwrap_or_else(|| op.target.clone()),
-            ),
+            "find_file" => {
+                files::find_file(&op.get_str("query").unwrap_or_else(|| op.target.clone()))
+            }
             "shell" => json!({"ok": false, "error": {"message": "shell is forbidden"}}),
             "search_memory" => {
-                json!({"ok": false, "error": {"message": "memory store not yet ported"}})
+                let q = op.get_str("query").unwrap_or_default();
+                let scope = op.get_str("scope").unwrap_or_else(|| "all".into());
+                let hits = crate::memory::search(&q, &scope);
+                if hits.is_empty() {
+                    json!({"ok": true, "message": "I don't have anything saved about that yet."})
+                } else {
+                    json!({"ok": true, "message": format!("Here's what I remember: {}.", hits.join("; "))})
+                }
             }
             "chat_reflex" => {
                 let mode = op.get_str("mode").unwrap_or_default();
@@ -256,11 +333,11 @@ impl PcExecutor {
                 json!({"ok": true, "message": format!("dictation {action} (Python pipeline owns audio)")})
             }
 
-            // ── reminders / chat (scheduler + LLM replies pending) ──
+            // ── reminders / chat ──
             "reminder" => {
-                let text = op.get_str("text").unwrap_or_default();
+                let text = op.get_str("text").unwrap_or_else(|| op.target.clone());
                 let delay = op.get_f64("delay_seconds", 60.0);
-                json!({"ok": true, "message": format!("Reminder set for {text} in {}s (in-process scheduler pending).", delay as i64)})
+                json!({"ok": true, "message": crate::memory::add_reminder(&text, delay)})
             }
             "chat" => {
                 let text = op.get_str("text").unwrap_or_default();
@@ -277,17 +354,31 @@ impl PcExecutor {
             "desktop_list_apps" => self.desktop.list_apps(),
             "desktop_task" => self.desktop.task(
                 &op.get_str("app").unwrap_or_default(),
-                &op.get_str("goal").or_else(|| op.get_str("task")).unwrap_or_else(|| op.target.clone()),
+                &op.get_str("goal")
+                    .or_else(|| op.get_str("task"))
+                    .unwrap_or_else(|| op.target.clone()),
             ),
             "desktop_click" | "click_in_app" => self.desktop.click(
                 &op.get_str("app").unwrap_or_else(|| op.target.clone()),
-                &op.get_str("target").or_else(|| op.get_str("name")).unwrap_or_default(),
+                &op.get_str("target")
+                    .or_else(|| op.get_str("name"))
+                    .unwrap_or_default(),
             ),
-            "desktop_type" => self.desktop.type_text(
-                &op.get_str("app").unwrap_or_else(|| op.target.clone()),
-                &op.get_str("field").or_else(|| op.get_str("target")).unwrap_or_default(),
-                &op.get_str("text").unwrap_or_default(),
-            ),
+            "desktop_type" => {
+                let app = op.get_str("app").unwrap_or_else(|| op.target.clone());
+                let text = op.get_str("text").unwrap_or_default();
+                if !app.is_empty() {
+                    self.desktop.type_into_app(&app, &text)
+                } else {
+                    self.desktop.type_text(
+                        &app,
+                        &op.get_str("field")
+                            .or_else(|| op.get_str("target"))
+                            .unwrap_or_default(),
+                        &text,
+                    )
+                }
+            }
             "desktop_set" => self.desktop.set_value(
                 &op.get_str("app").unwrap_or_else(|| op.target.clone()),
                 &op.get_str("target").unwrap_or_default(),
@@ -297,12 +388,12 @@ impl PcExecutor {
                 &op.get_str("app").unwrap_or_else(|| op.target.clone()),
                 &op.get_str("key").unwrap_or_default(),
             ),
-            "desktop_launch" => self.desktop.launch(
-                &op.get_str("app").unwrap_or_else(|| op.target.clone()),
-            ),
+            "desktop_launch" => self
+                .desktop
+                .launch(&op.get_str("app").unwrap_or_else(|| op.target.clone())),
 
             // ── CLI backends: opencli (in-page DOM) ──
-            "web_status" => self.web.status(),
+            "web_status" => self.web.status()?,
             "web_state" => self.web.cmd(&["state"]),
             "web_extract" | "web_read" => self.web.cmd(&["extract"]),
             "web_eval" => {
@@ -323,15 +414,27 @@ impl PcExecutor {
             "web_screenshot" => self.web.cmd(&["screenshot"]),
             "web_wait" => self.web.cmd(&["wait"]),
             "web_find" => {
-                let q = op.get_str("query").or_else(|| op.get_str("selector")).unwrap_or_default();
+                let q = op
+                    .get_str("query")
+                    .or_else(|| op.get_str("selector"))
+                    .unwrap_or_default();
                 self.web.cmd(&["find", q.as_str()])
             }
-            "web_click" | "web_type" | "web_fill" | "web_select" | "web_check" | "web_hover" | "web_upload" => {
-                let verb = operation.replacen("web_", "", 1);
+            "web_click" | "web_type" | "web_fill" | "web_select" | "web_check" | "web_uncheck"
+            | "web_hover" | "web_upload" => {
+                let verb = if operation == "web_uncheck" {
+                    "uncheck".to_string()
+                } else {
+                    operation.replacen("web_", "", 1)
+                };
                 let mut locator: Vec<String> = Vec::new();
                 for (flag, key) in [
-                    ("--name", "target"), ("--text", "text"), ("--value", "value"),
-                    ("--index", "index"), ("--selector", "selector"), ("--option", "option"),
+                    ("--name", "target"),
+                    ("--text", "text"),
+                    ("--value", "value"),
+                    ("--index", "index"),
+                    ("--selector", "selector"),
+                    ("--option", "option"),
                 ] {
                     if let Some(v) = op.get_str(key) {
                         if !v.is_empty() {
@@ -344,62 +447,140 @@ impl PcExecutor {
             }
             "web_tab" => {
                 let action = op.get_str("tab_action").unwrap_or_default();
-                let extra = op.get_str("url").or_else(|| op.get_str("tab_id")).unwrap_or_default();
-                let args: Vec<&str> = if extra.is_empty() {
-                    vec![action.as_str()]
-                } else {
-                    vec![action.as_str(), extra.as_str()]
-                };
-                self.web.cmd(&args)
+                let extra = op
+                    .get_str("url")
+                    .or_else(|| op.get_str("tab_id"))
+                    .unwrap_or_default();
+                let mut args: Vec<String> = vec!["tab".into(), action.into()];
+                if !extra.is_empty() {
+                    args.push(extra);
+                }
+                self.web.cmd_owned(&args)
             }
             "web_task" => {
                 let goal = op.get_str("goal").unwrap_or_else(|| op.target.clone());
                 // Deterministic path: "search for X on SITE" / "search for X"
                 // opens the site's search URL directly — no agent loop needed.
                 let gl = goal.to_lowercase();
-                let parsed = gl
-                    .strip_prefix("search for ")
-                    .and_then(|rest| {
-                        rest.rsplit_once(" on ")
-                            .map(|(q, site)| (q.to_string(), site.to_string()))
-                            .or_else(|| Some((rest.to_string(), "google".to_string())))
-                    });
+                let parsed = gl.strip_prefix("search for ").and_then(|rest| {
+                    rest.rsplit_once(" on ")
+                        .map(|(q, site)| (q.to_string(), site.to_string()))
+                        .or_else(|| Some((rest.to_string(), "google".to_string())))
+                });
                 if let Some((q, site)) = parsed {
                     if let Some(url) = web::OpenCli::search_url(&site, &q) {
-                        self.web.open_url(&url)
+                        self.web.open_url(&url)?
                     } else {
                         json!({"ok": false, "error": {"message": format!("unknown search site: {site}")}})
                     }
                 } else if goal.starts_with("http") || (goal.contains('.') && !goal.contains(' ')) {
-                    self.web.open_url(&goal)
+                    self.web.open_url(&goal)?
                 } else {
                     json!({"ok": false, "error": {"message": format!("web_task needs a search or URL goal, got: {goal}")}})
                 }
             }
             "web_navigate" | "web_goto" => {
                 let url = op.get_str("url").unwrap_or_else(|| op.target.clone());
-                self.web.open_url(&url)
+                self.web.open_url(&url)?
             }
 
             // ── CLI backends: agent-reach / hex ──
             "reach_status" => self.reach.reach_status(),
-            "reach_transcribe" => self.reach.transcribe(&op.get_str("source").unwrap_or_else(|| op.target.clone())),
-            "reach_video_info" => self.reach.video_info(&op.get_str("url").unwrap_or_else(|| op.target.clone())),
-            "reach_subtitles" => self.reach.subtitles(&op.get_str("url").unwrap_or_else(|| op.target.clone())),
-            "reach_read_url" => self.reach.read_url(&op.get_str("url").unwrap_or_else(|| op.target.clone())),
-            "reach_bili_search" => self.reach.bili_search(&op.get_str("query").unwrap_or_else(|| op.target.clone())),
+            "reach_transcribe" => self
+                .reach
+                .transcribe(&op.get_str("source").unwrap_or_else(|| op.target.clone())),
+            "reach_video_info" => self
+                .reach
+                .video_info(&op.get_str("url").unwrap_or_else(|| op.target.clone())),
+            "reach_subtitles" => self
+                .reach
+                .subtitles(&op.get_str("url").unwrap_or_else(|| op.target.clone())),
+            "reach_read_url" => self
+                .reach
+                .read_url(&op.get_str("url").unwrap_or_else(|| op.target.clone())),
+            "reach_bili_search" => self
+                .reach
+                .bili_search(&op.get_str("query").unwrap_or_else(|| op.target.clone())),
             "hex_status" => self.reach.hex_status(),
             "hex_dictation" => self.reach.hex_dictation(
                 &op.get_str("action").unwrap_or_else(|| "toggle".into()),
-                op.get_str("raw").map(|r| r == "true" || r == "1").unwrap_or(false),
+                op.get_str("raw")
+                    .map(|r| r == "true" || r == "1")
+                    .unwrap_or(false),
             ),
             "hex_meetings" => self.reach.hex_meetings(
                 &op.get_str("query").unwrap_or_default(),
                 op.get_f64("limit", 5.0) as usize,
             ),
+            "remember" => {
+                let text = op.get_str("text").unwrap_or_else(|| op.target.clone());
+                json!({"ok": true, "message": crate::memory::remember(&text)})
+            }
 
             _ => return Err(format!("Unknown PC action: {operation}")),
         })
+    }
+
+    /// Bounded agent loop: the LLM sees the goal plus a running log of
+    /// executed steps and results, then emits the next ops (or `done`).
+    /// Every op still goes through `execute`, so FORBIDDEN/CONFIRM gates
+    /// apply — confirm-level ops are skipped unless
+    /// JARVIS_AGENT_ALLOW_CONFIRM=1.
+    fn run_agent(&self, goal: &str) -> Value {
+        let goal = goal.trim();
+        if goal.is_empty() {
+            return json!({"ok": false, "error": {"message": "agent_task needs a goal"}});
+        }
+        let max_steps = std::env::var("JARVIS_AGENT_STEPS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(6)
+            .clamp(1, 20);
+        let allow_confirm = std::env::var("JARVIS_AGENT_ALLOW_CONFIRM").is_ok();
+        let mut history = String::new();
+        for step in 1..=max_steps {
+            match crate::llm::agent_next(goal, &history) {
+                crate::llm::AgentReply::Done(say) => {
+                    eprintln!("[agent] done after {} step(s): {say}", step - 1);
+                    return json!({"ok": true, "message": say, "steps": step - 1});
+                }
+                crate::llm::AgentReply::Failed => {
+                    return json!({"ok": false, "error": {"message": "agent planner failed or returned nothing usable"}});
+                }
+                crate::llm::AgentReply::Ops(ops) => {
+                    eprintln!(
+                        "[agent] step {step}: {}",
+                        ops.iter()
+                            .map(|o| o.operation())
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    );
+                    let mut log = String::new();
+                    for o in &ops {
+                        if o.operation() == "agent_task" {
+                            continue;
+                        }
+                        if o.safety() == "confirm" && !allow_confirm {
+                            log.push_str(&format!("- {} skipped (needs confirmation)\n", o.operation()));
+                            continue;
+                        }
+                        let (ok, msg) = self.execute(o);
+                        log.push_str(&format!(
+                            "- {} -> {}{}\n",
+                            o.operation(),
+                            if ok { "ok" } else { "FAIL" },
+                            if msg.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", truncate(&msg, 120))
+                            }
+                        ));
+                    }
+                    history.push_str(&format!("Step {step}:\n{log}"));
+                }
+            }
+        }
+        json!({"ok": false, "error": {"message": format!("agent hit step limit ({max_steps})")}})
     }
 }
 
@@ -409,7 +590,12 @@ fn ps_window(what: &str) -> Value {
     let script = format!(
         "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow); [DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow();' -Name W2 -Namespace W; [W.W2]::ShowWindow([W.W2]::GetForegroundWindow(), {cmd})"
     );
-    let out = cli::run("powershell", &["-NoProfile", "-Command", &script], std::time::Duration::from_secs(10), None);
+    let out = cli::run(
+        "powershell",
+        &["-NoProfile", "-Command", &script],
+        std::time::Duration::from_secs(10),
+        None,
+    );
     if out.timed_out {
         return json!({"ok": false, "error": {"message": "timeout"}});
     }
@@ -417,12 +603,16 @@ fn ps_window(what: &str) -> Value {
 }
 
 fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect() }
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n).collect()
+    }
 }
 
 /// Bare site names → URL, for `launch_app` ops that arrive without a `url`
 /// field (LLM/intent tiers emit `app: "youtube"`, which `start` can't resolve).
-fn site_url(name: &str) -> Option<String> {
+pub fn site_url(name: &str) -> Option<String> {
     let n = name.trim().to_lowercase();
     let n = n.strip_prefix("the ").unwrap_or(&n);
     let url = match n {
@@ -464,7 +654,12 @@ fn adjust_brightness(delta: i64) -> Value {
     let script = format!(
         "$wmi = Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; if ($wmi) {{ $cur = (Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness -ErrorAction SilentlyContinue).CurrentBrightness; $new = [math]::Max(0, [math]::Min(100, $cur + {delta})); $wmi | ForEach-Object {{ $_.WmiSetBrightness(1, $new) }}; Write-Output \"$new\" }} else {{ Write-Output \"unsupported\" }}"
     );
-    let out = cli::run("powershell", &["-NoProfile", "-Command", &script], std::time::Duration::from_secs(15), None);
+    let out = cli::run(
+        "powershell",
+        &["-NoProfile", "-Command", &script],
+        std::time::Duration::from_secs(15),
+        None,
+    );
     let text = out.stdout.trim().to_string();
     if text == "unsupported" || text.is_empty() {
         return json!({"ok": false, "error": {"message": "brightness control not supported on this display"}});

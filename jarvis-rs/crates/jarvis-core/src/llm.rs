@@ -3,6 +3,7 @@
 //! Only reached when the deterministic fast-plan finds nothing.
 
 use crate::op::{Op, OpData};
+use crate::validate::{validate_ops, VALID_OPS_SUMMARY};
 use serde_json::{json, Value};
 use std::env;
 use std::time::Duration;
@@ -17,14 +18,14 @@ INTENTS and how to use them:
   keys: press (data.key="enter|esc|f5|..."), hotkey (data.keys=["ctrl","s"]), type (data.text="...")
   media: volume_up, volume_down, mute, media_play_pause, media_next, media_previous
   system: lock_pc, open_task_manager, empty_recycle_bin, get_current_time, get_battery_status, brightness_up, brightness_down, break_timer, open_settings
-  desktop: desktop_press (data.app="<app>", data.key="alt+f4"), desktop_launch (data.app="<app>")
+  desktop: close_app (data.app="<app or site>", safety_level="confirm" — closes the app, or the browser tab when the name matches a site like "youtube"), desktop_press (data.app="<app>", data.key="alt+f4"), desktop_launch (data.app="<app>")
   files: open_file (data.path="..."), find_file (data.query="..."), delete (data.path="...", safety_level="confirm"), kill (data.process="...", safety_level="confirm"), rename_file (data.new_name="...", safety_level="confirm"), screenshot, open_desktop, open_downloads, open_documents, open_pictures
 - {"intent":"chat","data":{"text":"<short spoken answer>"}} — questions, conversation, jokes, and anything no action can execute (e.g. ordering food → explain you can't, offer to search instead).
 - {"intent":"summarize","data":{}} — summarize current page.
 - Break multi-step commands into multiple array elements, in order.
 
 EXAMPLES:
-"close youtube" → [{"intent":"pc_action","app":"pc","target":"","data":{"operation":"desktop_press","app":"youtube","key":"alt+f4","safety_level":"confirm"}}]
+"close youtube" → [{"intent":"pc_action","app":"pc","target":"","data":{"operation":"close_app","app":"youtube","safety_level":"confirm"}}]
 "search youtube for lofi beats" → [{"intent":"browser_action","app":"browser","data":{"action":"search","query":"lofi beats","site":"youtube"}}]
 "dim the screen" → [{"intent":"pc_action","app":"pc","target":"","data":{"operation":"brightness_down","safety_level":"safe"}}]
 "what's the weather" → [{"intent":"browser_action","app":"browser","data":{"action":"search","query":"weather today","safety_level":"safe"}}]
@@ -37,7 +38,11 @@ fn ollama_base() -> String {
 }
 
 fn ollama_model() -> String {
-    env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama3.2:1b".into())
+    // Qwen3-1.7B Q4: best interactive planner for CPU-only ~4-core machines
+    // (~20-30 tok/s; 4B-class models drop to ~8-12 tok/s = too slow for the
+    // voice path). OLLAMA_MODEL=qwen3:4b for patient/offline planning.
+    // See AGENTS.md "model tiers" and research_local_models.md.
+    env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen3:1.7b".into())
 }
 
 /// Pick the configured model if present in /api/tags, else the first
@@ -62,8 +67,15 @@ fn resolve_model() -> Option<String> {
         return None;
     }
     let configured = ollama_model();
-    if names.iter().any(|n| n == &configured || n.starts_with(&format!("{configured}:"))) {
+    if names
+        .iter()
+        .any(|n| n == &configured || n.starts_with(&format!("{configured}:")))
+    {
         return Some(configured);
+    }
+    // Configured model missing — prefer a qwen3 if present, else first.
+    if let Some(q) = names.iter().find(|n| n.contains("qwen3")) {
+        return Some(q.clone());
     }
     names.into_iter().next()
 }
@@ -74,9 +86,12 @@ fn ollama_online() -> bool {
 }
 
 fn user_message(text: &str) -> String {
-    // Context object isn't ported yet — command only, same as Python's
-    // "Context: none" path.
-    format!("Command: {text}\nContext:\nnone")
+    let ctx = crate::context::prompt_line();
+    if ctx.is_empty() {
+        format!("Command: {text}\nContext:\nnone")
+    } else {
+        format!("Command: {text}\nContext:\n{ctx}")
+    }
 }
 
 /// Strip markdown fences / think blocks, then pull out the first JSON array
@@ -137,13 +152,31 @@ fn extract_json_objects(text: &str) -> Vec<Value> {
 
 /// Translate an LLM step {intent, app, target, data} into an executable Op.
 fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
-    let intent = raw.get("intent").and_then(|v| v.as_str()).unwrap_or("unknown");
-    let app = raw.get("app").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-    let target = raw.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let confidence = raw.get("confidence").and_then(|v| v.as_f64()).unwrap_or(1.0);
-    let data = raw.get("data").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let intent = raw
+        .get("intent")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let app = raw
+        .get("app")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let target = raw
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let confidence = raw
+        .get("confidence")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let data = raw
+        .get("data")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
 
-    let mut op = match intent {
+    let op = match intent {
         "open_app" => {
             let mut d = data.clone();
             if !d.contains_key("operation") {
@@ -157,11 +190,15 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
             if app_val.contains('.') && !d.contains_key("url") {
                 d.insert("url".into(), app_val.into());
             }
-            d.entry("safety_level".to_string()).or_insert_with(|| "safe".into());
+            d.entry("safety_level".to_string())
+                .or_insert_with(|| "safe".into());
             Op::new("pc_action", "pc", &target, d)
         }
         "browser_action" => {
-            let action = data.get("action").and_then(|v| v.as_str()).unwrap_or("auto");
+            let action = data
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
             // "navigate" with a url → deterministic web_navigate.
             if action == "navigate" {
                 if let Some(u) = data.get("url").and_then(|v| v.as_str()) {
@@ -169,7 +206,11 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
                     d.insert("operation".into(), "web_navigate".into());
                     d.insert("url".into(), u.into());
                     d.insert("safety_level".into(), "safe".into());
-                    return finalize(Op::new("browser_action", "browser", &target, d), confidence, raw_text);
+                    return finalize(
+                        Op::new("browser_action", "browser", &target, d),
+                        confidence,
+                        raw_text,
+                    );
                 }
             }
             // Route through web_task with a goal derived from the action.
@@ -185,19 +226,25 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
                             _ => format!("search for {q}"),
                         }
                     }
-                    "click" => format!("click {}", data.get("target").and_then(|v| v.as_str()).unwrap_or("")),
+                    "click" => format!(
+                        "click {}",
+                        data.get("target").and_then(|v| v.as_str()).unwrap_or("")
+                    ),
                     other => other.to_string(),
                 });
             let mut d = OpData::new();
             d.insert("operation".into(), "web_task".into());
             d.insert("goal".into(), goal.into());
             d.insert("safety_level".into(), "safe".into());
-            if let Some(q) = data.get("query") { d.insert("query".into(), q.clone()); }
+            if let Some(q) = data.get("query") {
+                d.insert("query".into(), q.clone());
+            }
             Op::new("browser_action", "browser", &target, d)
         }
         "pc_action" => {
             let mut d = data.clone();
-            d.entry("safety_level".to_string()).or_insert_with(|| "safe".into());
+            d.entry("safety_level".to_string())
+                .or_insert_with(|| "safe".into());
             Op::new("pc_action", "pc", &target, d)
         }
         "chat" => {
@@ -219,7 +266,11 @@ fn step_to_op(raw: &Value, raw_text: &str) -> Option<Op> {
                 .get("text")
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .or_else(|| data.get("response").and_then(|v| v.as_str()).map(String::from))
+                .or_else(|| {
+                    data.get("response")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
                 .unwrap_or_else(|| format!("I understood '{intent}' but can't execute that yet."));
             let mut d = OpData::new();
             d.insert("operation".into(), "chat".into());
@@ -237,52 +288,348 @@ fn finalize(mut op: Op, confidence: f64, raw: &str) -> Option<Op> {
     Some(op)
 }
 
-/// Call Ollama and parse the step array. Returns empty on any failure.
-pub fn plan_ollama(text: &str) -> Vec<Op> {
+/// Raw Ollama chat completion. Returns the assistant text, None on failure.
+fn ollama_content(system: &str, user: &str) -> Option<String> {
     if !ollama_online() {
-        return vec![];
+        return None;
     }
-    let Some(model) = resolve_model() else { return vec![] };
+    let model = resolve_model()?;
     let payload = json!({
         "model": model,
         "messages": [
-            {"role": "system", "content": PLANNER_PROMPT},
-            {"role": "user", "content": user_message(text)},
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
         "stream": false,
         "format": "json",
+        "think": false,
         "keep_alive": "10m",
-        "options": {"temperature": 0.0, "num_predict": 256, "num_ctx": 4096, "num_thread": 4},
+        "options": {"temperature": 0.0, "num_predict": 512, "num_ctx": 4096, "num_thread": 4},
     });
     let url = format!("{}/api/chat", ollama_base());
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .build();
     let resp = match agent.post(&url).send_json(payload) {
         Ok(r) => r,
-        Err(e) => { eprintln!("[llm] ollama request failed: {e}"); return vec![]; }
+        Err(e) => {
+            eprintln!("[llm] ollama request failed: {e}");
+            return None;
+        }
     };
     let v: Value = match resp.into_json() {
         Ok(v) => v,
-        Err(e) => { eprintln!("[llm] ollama bad json: {e}"); return vec![]; }
+        Err(e) => {
+            eprintln!("[llm] ollama bad json: {e}");
+            return None;
+        }
     };
-    let content = v.pointer("/message/content").and_then(|c| c.as_str()).unwrap_or("");
-    eprintln!("[llm] model={model} raw={}", &content[..content.len().min(200)]);
-    let steps = extract_json_array(content);
+    let content = v
+        .pointer("/message/content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    eprintln!(
+        "[llm] ollama model={model} raw={}",
+        &content[..content.len().min(200)]
+    );
+    Some(content)
+}
+
+/// Call Ollama and parse the step array. Returns empty on any failure.
+fn ask_ollama(user: &str, raw: &str) -> Vec<Op> {
+    let Some(content) = ollama_content(PLANNER_PROMPT, user) else {
+        return vec![];
+    };
+    let steps = extract_json_array(&content);
     eprintln!("[llm] {} steps", steps.len());
-    steps.iter().filter_map(|s| step_to_op(s, text)).collect()
+    steps.iter().filter_map(|s| step_to_op(s, raw)).collect()
+}
+
+/// Raw Groq chat completion. Returns the assistant text, None on failure.
+/// Groq retires models often, so we try the configured model then a couple
+/// of known-good fallbacks (GROQ_LLM_MODEL overrides the head of the list).
+fn groq_content(system: &str, user: &str) -> Option<String> {
+    let key = match env::var("GROQ_API_KEY") {
+        Ok(k) if !k.trim().is_empty() => k,
+        _ => return None,
+    };
+    let mut models: Vec<String> = vec![env::var("GROQ_LLM_MODEL")
+        .unwrap_or_else(|_| "openai/gpt-oss-120b".into())];
+    for fb in ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"] {
+        if !models.iter().any(|m| m == fb) {
+            models.push(fb.to_string());
+        }
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build();
+    for model in &models {
+        let payload = json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 512,
+        });
+        let resp = match agent
+            .post("https://api.groq.com/openai/v1/chat/completions")
+            .set("Authorization", &format!("Bearer {key}"))
+            .send_json(payload)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[llm] groq model={model} request failed: {e}");
+                continue;
+            }
+        };
+        let v: Value = match resp.into_json() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[llm] groq model={model} bad json: {e}");
+                continue;
+            }
+        };
+        let content = v
+            .pointer("/choices/0/message/content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        eprintln!(
+            "[llm] groq model={model} raw={}",
+            &content[..content.len().min(200)]
+        );
+        return Some(content);
+    }
+    None
+}
+
+/// Call Groq's OpenAI-compatible chat completions and parse the step array.
+/// Same prompt + parsing as Ollama; ~1s vs ~10-20s for local llama3.2:1b.
+/// Model: GROQ_LLM_MODEL (default llama-3.3-70b-versatile).
+fn ask_groq(user: &str, raw: &str) -> Vec<Op> {
+    let Some(content) = groq_content(PLANNER_PROMPT, user) else {
+        return vec![];
+    };
+    let steps = extract_json_array(&content);
+    eprintln!("[llm] {} steps", steps.len());
+    steps.iter().filter_map(|s| step_to_op(s, raw)).collect()
+}
+
+fn ask_llm(user: &str, raw: &str) -> Vec<Op> {
+    // Cloud planner first when GROQ_API_KEY is set (JARVIS_LLM_CLOUD=0
+    // forces local Ollama); Ollama remains the offline fallback.
+    if env::var("JARVIS_LLM_CLOUD").map(|v| v != "0").unwrap_or(true)
+        && env::var("GROQ_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false)
+    {
+        let ops = ask_groq(user, raw);
+        if !ops.is_empty() {
+            return ops;
+        }
+        eprintln!("[llm] groq produced nothing — trying ollama");
+    }
+    ask_ollama(user, raw)
+}
+
+/// Public single-shot planner (used by tools/tests).
+pub fn plan_ollama(text: &str) -> Vec<Op> {
+    ask_ollama(&user_message(text), text)
+}
+
+/// Planner with strict output validation: reject unknown operations/missing
+/// parameters and retry once with a correction prompt before giving up.
+pub fn plan_llm_checked(text: &str) -> Vec<Op> {
+    let ops = ask_llm(&user_message(text), text);
+    if ops.is_empty() {
+        return ops;
+    }
+    match validate_ops(&ops) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[plan] llm plan rejected: {e}");
+            let corrected = ask_llm(&correction_message(text, &e), text);
+            match validate_ops(&corrected) {
+                Ok(v) => {
+                    eprintln!("[plan] llm retry accepted ({} ops)", v.len());
+                    v
+                }
+                Err(e2) => {
+                    eprintln!("[plan] llm retry rejected: {e2}");
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+/// Planner with strict output validation: reject unknown operations/missing
+/// parameters and retry once with a correction prompt before giving up.
+pub fn plan_ollama_checked(text: &str) -> Vec<Op> {
+    let ops = plan_ollama(text);
+    if ops.is_empty() {
+        return ops;
+    }
+    match validate_ops(&ops) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[plan] llm plan rejected: {e}");
+            let corrected = ask_ollama(&correction_message(text, &e), text);
+            match validate_ops(&corrected) {
+                Ok(v) => {
+                    eprintln!("[plan] llm retry accepted ({} ops)", v.len());
+                    v
+                }
+                Err(e2) => {
+                    eprintln!("[plan] llm retry rejected: {e2}");
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+// ── agent loop (multi-step autonomy) ──────────────────────────────────────
+
+/// One turn of the agent loop: either the next batch of ops to execute,
+/// or a signal that the goal is done / the planner failed.
+pub enum AgentReply {
+    Ops(Vec<Op>),
+    Done(String),
+    Failed,
+}
+
+const AGENT_PROMPT: &str = r#"You are the planning core of JARVIS, a Windows voice assistant that can control the whole PC: windows, keyboard/mouse, media, files, browser (via opencli DOM ops and web_task), desktop apps (via agent-desktop), and web research (via agent-reach). A high-level goal was given; you see the steps already taken and their results. Decide the NEXT actions.
+
+Reply with ONLY one JSON object inside a ```json block — no prose:
+- To act: {"ops":[<step>, ...]} — 1 to 3 steps, each in planner format: {"intent":"pc_action","app":"pc","target":"","data":{"operation":"<op>", ...fields}} or {"intent":"open_app","app":"<name or url>","data":{}} or {"intent":"browser_action","app":"browser","data":{"action":"search","query":"...","site":"..."}}.
+- To finish: {"done":true,"say":"<one short sentence to speak>"} — when the goal is complete, impossible with available ops, or blocked on something only the user can provide.
+
+Rules: check results before repeating an action — if a step FAILED, adapt (different app/site/op) or finish; never retry the identical failing step. Prefer deterministic ops (launch_app, web_task "search for X on SITE", type, press, hotkey) over exploratory ones. Keep batches small so results can be checked between them. Do NOT emit "agent_task" or "shell" inside ops. Available operations: "#;
+
+/// One agent-loop turn. Tries Groq first, then local Ollama.
+pub fn agent_next(goal: &str, history: &str) -> AgentReply {
+    let hist = if history.trim().is_empty() {
+        "(nothing yet)".to_string()
+    } else {
+        history.to_string()
+    };
+    let ctx = crate::context::prompt_line();
+    let ctx_line = if ctx.is_empty() {
+        String::new()
+    } else {
+        format!("CURRENT SCREEN CONTEXT: {ctx}\n")
+    };
+    let user = format!(
+        "GOAL: {goal}\n{ctx_line}\nSTEPS SO FAR:\n{hist}\n\nDecide the next actions."
+    );
+    let system = format!("{AGENT_PROMPT}{VALID_OPS_SUMMARY}");
+    let content = match env::var("JARVIS_LLM_CLOUD").map(|v| v != "0").unwrap_or(true)
+        && env::var("GROQ_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false)
+    {
+        true => groq_content(&system, &user).or_else(|| ollama_content(&system, &user)),
+        false => ollama_content(&system, &user),
+    };
+    let Some(content) = content else {
+        eprintln!("[agent] planner unavailable");
+        return AgentReply::Failed;
+    };
+
+    // Preferred shape: {"ops":[...]} or {"done":true,...}
+    if let Some(v) = extract_json_objects(&content).into_iter().next() {
+        if v.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+            let say = v
+                .get("say")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Done.")
+                .to_string();
+            return AgentReply::Done(say);
+        }
+        if let Some(arr) = v.get("ops").and_then(|o| o.as_array()) {
+            let ops: Vec<Op> = arr.iter().filter_map(|s| step_to_op(s, goal)).collect();
+            if !ops.is_empty() {
+                return match validate_ops(&ops) {
+                    Ok(v) => AgentReply::Ops(v),
+                    Err(e) => {
+                        eprintln!("[agent] ops rejected: {e}");
+                        AgentReply::Failed
+                    }
+                };
+            }
+        }
+    }
+
+    // Fallback: bare step array (same format as the one-shot planner).
+    let steps = extract_json_array(&content);
+    if !steps.is_empty() {
+        let ops: Vec<Op> = steps.iter().filter_map(|s| step_to_op(s, goal)).collect();
+        if !ops.is_empty() {
+            if let Ok(v) = validate_ops(&ops) {
+                return AgentReply::Ops(v);
+            }
+        }
+    }
+    eprintln!("[agent] unparseable reply: {}", &content[..content.len().min(160)]);
+    AgentReply::Failed
+}
+
+fn correction_message(text: &str, error: &str) -> String {
+    format!(
+        "Command: {text}\nYour previous plan was rejected: {error}\nReturn a corrected JSON array using ONLY these operations: {VALID_OPS_SUMMARY}\nNotes: \"open_app\" is an intent, not an operation; use \"launch_app\" with \"app\" or \"url\". \"type\" needs a non-empty \"text\". Destructive ops (delete/kill/rename_file) need \"safety_level\":\"confirm\". Never invent operations."
+    )
 }
 
 // ── smart fallback (no AI needed) ─────────────────────────────────────────
+
+/// Phrases that request multi-step autonomy → a single `agent_task` op
+/// carrying the whole utterance as the goal. Checked before composition so
+/// "agent X and Y" stays one goal for the agent loop to decompose.
+pub fn agent_task_op(text: &str) -> Option<Op> {
+    const AGENT_PREFIXES: &[&str] = &[
+        "agent ",
+        "autonomous ",
+        "autonomously ",
+        "handle ",
+        "take care of ",
+        "figure out ",
+        "sort out ",
+        "deal with ",
+    ];
+    let t = text.trim().to_lowercase();
+    if !AGENT_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return None;
+    }
+    let raw = text.trim().to_string();
+    let mut d = OpData::new();
+    d.insert("operation".into(), "agent_task".into());
+    d.insert("goal".into(), raw.clone().into());
+    d.insert("safety_level".into(), "safe".into());
+    let mut o = Op::new("pc_action", "pc", "", d);
+    o.confidence = 0.9;
+    o.raw = raw;
+    Some(o)
+}
 
 pub fn smart_fallback(text: &str) -> Vec<Op> {
     let t = text.trim().to_lowercase();
     let raw = text.trim().to_string();
 
+    // Multi-step autonomy phrases route to the agent loop.
+    if let Some(o) = agent_task_op(text) {
+        return vec![o];
+    }
+
     let launch = |app: &str, url: Option<&str>, conf: f64| -> Op {
         let mut d = OpData::new();
         d.insert("operation".into(), "launch_app".into());
         d.insert("safety_level".into(), "safe".into());
-        if let Some(u) = url { d.insert("url".into(), u.into()); }
-        if !app.is_empty() { d.insert("app".into(), app.into()); }
+        if let Some(u) = url {
+            d.insert("url".into(), u.into());
+        }
+        if !app.is_empty() {
+            d.insert("app".into(), app.into());
+        }
         let mut o = Op::new("pc_action", "pc", app, d);
         o.confidence = conf;
         o.raw = raw.clone();
@@ -290,11 +637,18 @@ pub fn smart_fallback(text: &str) -> Vec<Op> {
     };
 
     // "Open X" catch-all
-    if let Some(c) = crate::plan::caps_pub(r"(?i)^(?:open|launch|start|go to|visit|navigate to)\s+(.+)$", &t) {
+    if let Some(c) = crate::plan::caps_pub(
+        r"(?i)^(?:open|launch|start|go to|visit|navigate to)\s+(.+)$",
+        &t,
+    ) {
         if c.len() >= 2 {
             let target = c[1].trim().to_string();
             if target.contains('.') && !target.contains(' ') {
-                let url = if target.starts_with("http") { target.clone() } else { format!("https://{target}") };
+                let url = if target.starts_with("http") {
+                    target.clone()
+                } else {
+                    format!("https://{target}")
+                };
                 return vec![launch("", Some(&url), 0.90)];
             }
             return vec![launch(&target, None, 0.85)];
@@ -302,15 +656,25 @@ pub fn smart_fallback(text: &str) -> Vec<Op> {
     }
 
     // "Open X folder/file"
-    if let Some(c) = crate::plan::caps_pub(r"(?i)^(?:open|launch|show|find|search(?: for)?|go to)\s+(.+?)\s+(?:file|folder|document|dir|directory)$", &t) {
+    if let Some(c) = crate::plan::caps_pub(
+        r"(?i)^(?:open|launch|show|find|search(?: for)?|go to)\s+(.+?)\s+(?:file|folder|document|dir|directory)$",
+        &t,
+    ) {
         if c.len() >= 2 {
             let target = c[1].trim().to_lowercase();
             let shell_map = [
-                ("documents", "shell:Personal"), ("downloads", "shell:Downloads"),
-                ("pictures", "shell:My Pictures"), ("music", "shell:My Music"),
-                ("videos", "shell:My Video"), ("desktop", "shell:Desktop"),
+                ("documents", "shell:Personal"),
+                ("downloads", "shell:Downloads"),
+                ("pictures", "shell:My Pictures"),
+                ("music", "shell:My Music"),
+                ("videos", "shell:My Video"),
+                ("desktop", "shell:Desktop"),
             ];
-            let path = shell_map.iter().find(|(k, _)| *k == target).map(|(_, v)| *v).unwrap_or(&target);
+            let path = shell_map
+                .iter()
+                .find(|(k, _)| *k == target)
+                .map(|(_, v)| *v)
+                .unwrap_or(&target);
             let mut d = OpData::new();
             d.insert("operation".into(), "launch_app".into());
             d.insert("app".into(), "explorer".into());
@@ -324,7 +688,10 @@ pub fn smart_fallback(text: &str) -> Vec<Op> {
     }
 
     // "Search for X" → google
-    if let Some(c) = crate::plan::caps_pub(r"(?i)^(?:search|google|look up|find|search for|google for)\s+(.+)$", &t) {
+    if let Some(c) = crate::plan::caps_pub(
+        r"(?i)^(?:search|google|look up|find|search for|google for)\s+(.+)$",
+        &t,
+    ) {
         if c.len() >= 2 {
             let q = c[1].trim().to_string();
             let mut d = OpData::new();
@@ -340,7 +707,10 @@ pub fn smart_fallback(text: &str) -> Vec<Op> {
     }
 
     // "Click X"
-    if let Some(c) = crate::plan::caps_pub(r"(?i)^(?:click|press|tap|select|hit)\s+(?:the\s+|on\s+)?(.+)$", &t) {
+    if let Some(c) = crate::plan::caps_pub(
+        r"(?i)^(?:click|press|tap|select|hit)\s+(?:the\s+|on\s+)?(.+)$",
+        &t,
+    ) {
         if c.len() >= 2 {
             let target = c[1].trim().to_string();
             let mut d = OpData::new();
@@ -386,7 +756,11 @@ pub fn smart_fallback(text: &str) -> Vec<Op> {
     if let Some(c) = crate::plan::caps_pub(r"(?i)^(?:go to|navigate to|head to)\s+(.+)$", &t) {
         if c.len() >= 2 {
             let target = c[1].trim().to_string();
-            let url = if target.starts_with("http") { target.clone() } else { format!("https://{target}") };
+            let url = if target.starts_with("http") {
+                target.clone()
+            } else {
+                format!("https://{target}")
+            };
             let mut d = OpData::new();
             d.insert("operation".into(), "web_task".into());
             d.insert("goal".into(), format!("go to {target}").into());
@@ -404,7 +778,10 @@ pub fn smart_fallback(text: &str) -> Vec<Op> {
     let mut d = OpData::new();
     d.insert("operation".into(), "chat_reflex".into());
     d.insert("mode".into(), "teach_prompt".into());
-    d.insert("text".into(), format!("I don't recognize '{raw}'. Teach me!").into());
+    d.insert(
+        "text".into(),
+        format!("I don't recognize '{raw}'. Teach me!").into(),
+    );
     d.insert("safety_level".into(), "safe".into());
     let mut o = Op::new("pc_action", "pc", "", d);
     o.confidence = 0.0;

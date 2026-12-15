@@ -55,21 +55,42 @@ Op JSON shape = Python `IntentResult.data` plus `safety_level`. `--op` forces
 
 ## Plan pipeline
 
-`jarvis_core::plan(text)` mirrors `Planner.plan()` ordering:
-1. `plan::fast_plan` — deterministic regex layer (~283 reflex triggers)
-2. `llm::plan_ollama` — Ollama `/api/chat` (same PLANNER_PROMPT, model
-   resolution, JSON-array extraction as Python; `OLLAMA_BASE_URL` /
-   `OLLAMA_MODEL` env vars honored; skipped in ~ms when Ollama is down)
-3. `llm::smart_fallback` — rule-based catch-alls (open/go-to/search/
-   click/type/summarize) + teach prompt, same as `_smart_fallback`
+`jarvis_core::plan(text)`:
+1. `compose::plan_composed` — deterministic "open/act X and/then <action>" →
+   ordered ops, with a ~1.5s focus wait before a type/click/press after a
+   launch/close/switch. Tries full splits, then 2-part splits; does not
+   split "search for cats and dogs" or break "type hi and bye".
+2. `plan::fast_plan` — deterministic regex layer (~283 reflex triggers)
+3. `intent::plan_intent` — embedding intent match (~50 ms)
+4. `llm::plan_ollama_checked` — Ollama `/api/chat` with strict output
+   validation (allowlist, required params, alias normalization) and one
+   correction retry; `JARVIS_NO_LLM=1` skips this tier.
+5. `llm::smart_fallback` — rule-based catch-alls + teach prompt.
 
-## Not yet ported (returns "not yet ported" or falls through)
+`validate::validate_ops` runs on every LLM plan before execution; unknown
+operations/missing params are rejected, not sent to the executor. The wake
+command worker prepends a 1.5s wait before a follow-up type after a recent
+app launch and keeps a 30s follow-up window (`JARVIS_FOLLOWUP_SECS`).
 
-- LLM planner, teach mode, learned workflows, semantic matcher, memory
+## Not yet ported / limited
+
+- LLM-only multi-step commands (no open/and pattern) still rely on the 1B
+  model and can collapse to chat or emit only the first op; deterministic
+  composition covers the common "open X and type Y" cases.
+- teach mode, learned workflows, semantic matcher, memory
 - `delete`/`kill`/`rename_file` file-resolution paths, `screenshot`,
   `find_file`, `search_memory`, night-light/focus-assist toggles
 - Reminder scheduling (op parses; no timer yet), chat/LLM replies
-- Multi-step conjunction commands ("X and then Y") — need the full planner
+- Story/chat generation: the LLM chat op echoes the command text; no
+  generative story/answer content yet (plan-level `chat` works, content does not)
+
+## Third-party references
+
+- [`references/asr-robustness.md`](references/asr-robustness.md) — same
+  words, different acoustics: research notes and repos (Speech Robust Bench,
+  telephony-wer-bench, Mega-ASR) plus a plan for testing Parakeet/KWS on
+  noisy/codec/tempo/level variants. `agent-reach transcribe` needs a Groq or
+  OpenAI key; it was not configured here.
 
 ## Build notes (Windows)
 

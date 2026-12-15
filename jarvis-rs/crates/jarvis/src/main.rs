@@ -19,7 +19,9 @@ fn main() {
         eprintln!("  jarvis --plan \"<command>\" show planned ops (no execution)");
         eprintln!("  jarvis status             check CLI backend availability");
         eprintln!("  jarvis say \"<text>\"       speak text (Edge neural voice)");
-        eprintln!("  jarvis listen             push-to-talk via Hex dictation → plan → execute → speak");
+        eprintln!(
+            "  jarvis listen             push-to-talk via Hex dictation → plan → execute → speak"
+        );
         std::process::exit(0);
     }
 
@@ -38,7 +40,10 @@ fn main() {
         let backend = args.get(1).map(|s| s.as_str()).unwrap_or("status");
         match backend {
             "status" => {
-                println!("{}", serde_json::to_string_pretty(&jarvis_core::tts::status()).unwrap());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&jarvis_core::tts::status()).unwrap()
+                );
             }
             "pocket" | "supertonic" | "edge" | "system" => {
                 let text = args.get(2..).map(|s| s.join(" ")).unwrap_or_else(|| {
@@ -51,11 +56,21 @@ fn main() {
                     _ => Ok(()),
                 };
                 match backend {
-                    "system" => { jarvis_core::tts::speak_system(&text); }
-                    _ => { if let Err(e) = ok { eprintln!("tts {backend} failed: {e}"); std::process::exit(1); } }
+                    "system" => {
+                        jarvis_core::tts::speak_system(&text);
+                    }
+                    _ => {
+                        if let Err(e) = ok {
+                            eprintln!("tts {backend} failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
-            other => { eprintln!("unknown tts backend '{other}'"); std::process::exit(2); }
+            other => {
+                eprintln!("unknown tts backend '{other}'");
+                std::process::exit(2);
+            }
         }
         return;
     }
@@ -94,7 +109,27 @@ fn main() {
         }
         match jarvis_core::wake::transcribe_file(&path) {
             Ok(t) => println!("{t}"),
-            Err(e) => { eprintln!("transcribe error: {e}"); std::process::exit(1); }
+            Err(e) => {
+                eprintln!("transcribe error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args[0] == "bench-asr" {
+        let path = args.get(1).cloned().unwrap_or_default();
+        if path.is_empty() {
+            eprintln!("usage: jarvis bench-asr <file.wav> [iters]");
+            std::process::exit(2);
+        }
+        let iters = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+        match jarvis_core::wake::bench_file(&path, iters) {
+            Ok(t) => println!("{t}"),
+            Err(e) => {
+                eprintln!("bench error: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -102,6 +137,14 @@ fn main() {
     if args[0] == "wake" {
         if let Err(e) = jarvis_core::wake::run() {
             eprintln!("wake error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args[0] == "gemini" {
+        if let Err(e) = jarvis_core::gemini_live::run() {
+            eprintln!("gemini error: {e}");
             std::process::exit(1);
         }
         return;
@@ -136,7 +179,10 @@ fn main() {
         }
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) => { eprintln!("cannot read {path}: {e}"); std::process::exit(2); }
+            Err(e) => {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(2);
+            }
         };
         for line in text.lines() {
             let line = line.trim();
@@ -150,11 +196,52 @@ fn main() {
             let ops_str = if ops.is_empty() {
                 "(none)".to_string()
             } else {
-                ops.iter().map(|o| o.operation()).collect::<Vec<_>>().join("|")
+                ops.iter()
+                    .map(|o| o.operation())
+                    .collect::<Vec<_>>()
+                    .join("|")
             };
             println!("{phrase}\t{tier}\t{ops_str}");
         }
         return;
+    }
+
+    if args[0] == "doctor" {
+        jarvis_core::doctor::report();
+        return;
+    }
+
+    if args[0] == "browser" {
+        let sub = args.get(1).map(String::as_str).unwrap_or("doctor");
+        match sub {
+            "doctor" => jarvis_core::exec::web::browser_doctor(),
+            "open" => {
+                let url = args
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| "https://www.google.com".to_string());
+                std::process::exit(jarvis_core::exec::web::browser_open(&url));
+            }
+            _ => {
+                eprintln!("usage: jarvis browser doctor | jarvis browser open <url>");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    if args[0] == "live" {
+        let log = args
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| "live_wake.log".into());
+        match jarvis_core::live::run(&log) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("live error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Executor construction (enigo + backend resolution) only when needed.
@@ -173,7 +260,10 @@ fn main() {
         let raw = args.get(1).cloned().unwrap_or_default();
         let v: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
-            Err(e) => { eprintln!("bad op JSON: {e}"); std::process::exit(2); }
+            Err(e) => {
+                eprintln!("bad op JSON: {e}");
+                std::process::exit(2);
+            }
         };
         let mut map = v.as_object().cloned().unwrap_or_default();
         map.insert("safety_level".into(), Value::String("confirm".into()));
@@ -185,7 +275,7 @@ fn main() {
 
     // Default: natural-language command.
     let text = args.join(" ");
-    let ops = jarvis_core::plan(&text);
+    let (tier, ops) = jarvis_core::plan_with_tier(&text);
     if ops.is_empty() {
         println!("No plan could be produced for that command.");
         std::process::exit(3);
@@ -193,8 +283,18 @@ fn main() {
     let mut failed = false;
     for op in &ops {
         let (ok, msg) = executor.execute(op);
-        println!("{}", if ok { format!("OK: {msg}") } else { format!("FAIL: {msg}") });
+        println!(
+            "{}",
+            if ok {
+                format!("OK: {msg}")
+            } else {
+                format!("FAIL: {msg}")
+            }
+        );
         failed |= !ok;
+    }
+    if !failed && jarvis_core::reflex::is_learnable(tier) {
+        jarvis_core::reflex::record(&text, &ops, tier);
     }
     std::process::exit(if failed { 1 } else { 0 });
 }
@@ -219,7 +319,10 @@ fn listen_loop() {
         println!("\n🎙  Hex dictation starting — speak, then press Enter here to finish.");
         let start = reach.hex_dictation("start", false);
         if !start.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            eprintln!("dictation start failed: {}", jarvis_core::exec::cli::message_of(&start));
+            eprintln!(
+                "dictation start failed: {}",
+                jarvis_core::exec::cli::message_of(&start)
+            );
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
         }
@@ -240,7 +343,10 @@ fn listen_loop() {
             continue;
         }
         println!("🗣  \"{transcript}\"");
-        if matches!(transcript.to_lowercase().as_str(), "exit" | "quit" | "stop listening") {
+        if matches!(
+            transcript.to_lowercase().as_str(),
+            "exit" | "quit" | "stop listening"
+        ) {
             println!("bye.");
             break;
         }
@@ -266,18 +372,7 @@ fn listen_loop() {
 
 /// Same cascade as jarvis_core::plan, but reports which tier produced the ops.
 fn plan_tiered(text: &str) -> (&'static str, Vec<Op>) {
-    let ops = jarvis_core::plan::fast_plan(text);
-    if !ops.is_empty() {
-        return ("fast", ops);
-    }
-    if let Some(op) = jarvis_core::intent::plan_intent(text) {
-        return ("intent", vec![op]);
-    }
-    let ops = jarvis_core::llm::plan_ollama(text);
-    if !ops.is_empty() {
-        return ("llm", ops);
-    }
-    ("fallback", jarvis_core::llm::smart_fallback(text))
+    jarvis_core::plan_with_tier(text)
 }
 
 /// Pull the transcript text out of a `hex dictation stop --print` result.

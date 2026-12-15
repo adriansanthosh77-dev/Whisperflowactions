@@ -67,8 +67,7 @@ fn load_pocket() -> Result<Arc<OfflineTts>, String> {
     let slot = TTS.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().map_err(|e| e.to_string())?;
     if guard.is_none() {
-        let dir = model_dir("pocket-tts")
-            .ok_or("pocket-tts model pack not found under models/")?;
+        let dir = model_dir("pocket-tts").ok_or("pocket-tts model pack not found under models/")?;
         let f = |n: &str| Some(dir.join(n).to_string_lossy().into_owned());
         let config = OfflineTtsConfig {
             model: OfflineTtsModelConfig {
@@ -164,7 +163,10 @@ pub fn speak_pocket(text: &str) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let tts = load_pocket()?;
     if timing_enabled() {
-        eprintln!("[tts] pocket model load: {:.0}ms", t0.elapsed().as_secs_f32() * 1000.0);
+        eprintln!(
+            "[tts] pocket model load: {:.0}ms",
+            t0.elapsed().as_secs_f32() * 1000.0
+        );
     }
     let mut gen = GenerationConfig {
         speed: 1.0,
@@ -174,17 +176,18 @@ pub fn speak_pocket(text: &str) -> Result<(), String> {
     extra.insert("seed".to_string(), serde_json::json!(42));
     gen.extra = Some(extra);
 
-    let voice_wav = std::env::var("JARVIS_POCKET_VOICE").ok().map(PathBuf::from).or_else(|| {
-        model_dir("pocket-tts").map(|d| d.join("test_wavs").join("bria.wav"))
-    });
+    let voice_wav = std::env::var("JARVIS_POCKET_VOICE")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| model_dir("pocket-tts").map(|d| d.join("test_wavs").join("bria.wav")));
     if let Some(w) = voice_wav.filter(|p| p.is_file()) {
         if let Some(wave) = Wave::read(&w.to_string_lossy()) {
             gen.reference_audio = Some(wave.samples().to_vec());
             gen.reference_sample_rate = wave.sample_rate();
-            gen.extra
-                .as_mut()
-                .unwrap()
-                .insert("max_reference_audio_len".to_string(), serde_json::json!(10.0));
+            gen.extra.as_mut().unwrap().insert(
+                "max_reference_audio_len".to_string(),
+                serde_json::json!(10.0),
+            );
         }
     }
 
@@ -198,7 +201,10 @@ pub fn synth_supertonic(text: &str) -> Result<Vec<u8>, String> {
     let t0 = std::time::Instant::now();
     let tts = load_supertonic()?;
     if timing_enabled() {
-        eprintln!("[tts] supertonic model load: {:.0}ms", t0.elapsed().as_secs_f32() * 1000.0);
+        eprintln!(
+            "[tts] supertonic model load: {:.0}ms",
+            t0.elapsed().as_secs_f32() * 1000.0
+        );
     }
     let sid: i32 = std::env::var("JARVIS_SUPERTONIC_SID")
         .ok()
@@ -253,5 +259,3 @@ pub fn probe() -> serde_json::Value {
         "available": available(),
     })
 }
-
-

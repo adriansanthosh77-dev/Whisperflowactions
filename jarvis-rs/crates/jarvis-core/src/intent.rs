@@ -42,7 +42,11 @@ fn cache_dir() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
-            for cand in [d.join("models"), d.join("..").join("models"), d.join("..").join("..").join("models")] {
+            for cand in [
+                d.join("models"),
+                d.join("..").join("models"),
+                d.join("..").join("..").join("models"),
+            ] {
                 if cand.is_dir() {
                     return cand.join("fastembed");
                 }
@@ -68,28 +72,25 @@ fn engine() -> Option<&'static Engine> {
             if texts.is_empty() {
                 return None;
             }
-            // Embedding model: all-MiniLM-L6-v2 by default — empirically the
-            // best fit for short imperative voice commands (BGE-small-en
-            // produced spurious matches on the 701-phrase corpus).
-            // JARVIS_EMBED_MODEL=minilm|bge|e5 overrides.
-            let (model, query_prefix, passage_prefix) =
-                match std::env::var("JARVIS_EMBED_MODEL")
-                    .unwrap_or_else(|_| "minilm".into())
-                    .to_lowercase()
-                    .as_str()
-                {
-                    "bge" | "bgesmall" | "bge-small" => (
-                        EmbeddingModel::BGESmallENV15,
-                        "Represent this sentence for searching relevant passages: ",
-                        "",
-                    ),
-                    "e5" | "multilingual" | "multilinguale5small" => (
-                        EmbeddingModel::MultilingualE5Small,
-                        "query: ",
-                        "passage: ",
-                    ),
-                    _ => (EmbeddingModel::AllMiniLML6V2, "", ""),
-                };
+            // Embedding model: google/embeddinggemma-300m by default —
+            // strongest quality-per-MB for short voice commands on CPU.
+            // JARVIS_EMBED_MODEL=gemma|minilm|bge|e5 overrides.
+            let (model, query_prefix, passage_prefix) = match std::env::var("JARVIS_EMBED_MODEL")
+                .unwrap_or_else(|_| "gemma".into())
+                .to_lowercase()
+                .as_str()
+            {
+                "minilm" | "allminilm" => (EmbeddingModel::AllMiniLML6V2, "", ""),
+                "bge" | "bgesmall" | "bge-small" => (
+                    EmbeddingModel::BGESmallENV15,
+                    "Represent this sentence for searching relevant passages: ",
+                    "",
+                ),
+                "e5" | "multilingual" | "multilinguale5small" => {
+                    (EmbeddingModel::MultilingualE5Small, "query: ", "passage: ")
+                }
+                _ => (EmbeddingModel::EmbeddingGemma300MQ4, "", ""),
+            };
             let texts: Vec<String> = texts
                 .iter()
                 .map(|t| format!("{passage_prefix}{t}"))
@@ -141,7 +142,10 @@ pub fn warmup() {
 /// Best (intent_id, score) for a transcript. Returns None when the engine
 /// is unavailable, disabled, or below threshold.
 pub fn match_intent(raw: &str) -> Option<(String, f64)> {
-    if std::env::var("JARVIS_INTENT").map(|v| v == "0").unwrap_or(false) {
+    if std::env::var("JARVIS_INTENT")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+    {
         return None;
     }
     let eng = engine()?;
@@ -172,7 +176,10 @@ pub fn match_intent(raw: &str) -> Option<(String, f64)> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.58);
     if score < min {
-        eprintln!("[intent] best={} score={score:.3} < {min}", eng.intents[eng.owners[idx]].id);
+        eprintln!(
+            "[intent] best={} score={score:.3} < {min}",
+            eng.intents[eng.owners[idx]].id
+        );
         return None;
     }
     let id = eng.intents[eng.owners[idx]].id.clone();
@@ -217,16 +224,52 @@ pub fn build_op(id: &str, raw: &str, score: f64) -> Option<Op> {
         }
         "press_enter" => key_op("enter", raw, score),
         "press_escape" => key_op("escape", raw, score),
-        "type_text" => build_trailing("type", "text", &t, raw, score,
-            r"(?i)^(?:type|write|dictate|spell(?:\s+out)?)\s+(.+)$", ""),
-        "open_file_arg" => build_trailing("open_file", "path", &t, raw, score,
-            r"(?i)^(?:open|launch|pull\s+up|show|bring\s+up|view)\s+(?:the\s+|my\s+|a\s+|an\s+|that\s+)?(.+?)(?:\s+(?:file|document|folder|please))?$", "safe"),
-        "find_file_arg" => build_trailing("find_file", "query", &t, raw, score,
-            r"(?i)^(?:find|locate|where\s+is|look\s+for|search\s+for)\s+(?:my\s+|the\s+)?(.+?)(?:\s+(?:file|document|folder|please))?$", "safe"),
-        "delete_arg" => build_trailing("delete", "path", &t, raw, score,
-            r"(?i)^(?:delete|erase|remove|get\s+rid\s+of)\s+(?:the\s+|my\s+|that\s+)?(.+?)(?:\s+(?:file|document|please))?$", "confirm"),
-        "kill_arg" => build_trailing("kill", "process", &t, raw, score,
-            r"(?i)^(?:kill|end|terminate|stop)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:process|app|please))?$", "confirm"),
+        "type_text" => build_trailing(
+            "type",
+            "text",
+            &t,
+            raw,
+            score,
+            r"(?i)^(?:type|write|dictate|spell(?:\s+out)?)\s+(.+)$",
+            "",
+        ),
+        "open_file_arg" => build_trailing(
+            "open_file",
+            "path",
+            &t,
+            raw,
+            score,
+            r"(?i)^(?:open|launch|pull\s+up|show|bring\s+up|view)\s+(?:the\s+|my\s+|a\s+|an\s+|that\s+)?(.+?)(?:\s+(?:file|document|folder|please))?$",
+            "safe",
+        ),
+        "find_file_arg" => build_trailing(
+            "find_file",
+            "query",
+            &t,
+            raw,
+            score,
+            r"(?i)^(?:find|locate|where\s+is|look\s+for|search\s+for)\s+(?:my\s+|the\s+)?(.+?)(?:\s+(?:file|document|folder|please))?$",
+            "safe",
+        ),
+        "delete_arg" => build_trailing(
+            "delete",
+            "path",
+            &t,
+            raw,
+            score,
+            r"(?i)^(?:delete|erase|remove|get\s+rid\s+of)\s+(?:the\s+|my\s+|that\s+)?(.+?)(?:\s+(?:file|document|please))?$",
+            "confirm",
+        ),
+        "kill_arg" => build_trailing(
+            "kill",
+            "process",
+            &t,
+            raw,
+            score,
+            r"(?i)^(?:kill|end|terminate|stop)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:process|app|please))?$",
+            "confirm",
+        ),
+        "close_app_arg" => build_close_app(&t, raw, score),
         "wait_seconds" => build_wait(&t, raw, score),
         "new_window" => {
             let mut d = OpData::new();
@@ -271,10 +314,47 @@ fn build_trailing(
     op_with(op_name, d, raw, score)
 }
 
+/// "close youtube" / "shut down spotify" → close_app with the named target.
+/// Generic words ("close the app") are rejected — those belong to close_window.
+fn build_close_app(t: &str, raw: &str, score: f64) -> Option<Op> {
+    let re = regex::Regex::new(
+        r"(?i)^(?:close|shut(?:\s+down)?|exit|quit|dismiss)\s+(?:the\s+|this\s+|my\s+|that\s+)?(.+?)(?:\s+(?:app|application|program|window|please))?$",
+    )
+    .ok()?;
+    let arg = re.captures(t)?.get(1)?.as_str().trim().to_lowercase();
+    const GENERIC: &[&str] = &[
+        "app",
+        "window",
+        "program",
+        "application",
+        "it",
+        "this",
+        "that",
+        "thing",
+        "everything",
+    ];
+    if arg.is_empty() || GENERIC.contains(&arg.as_str()) {
+        return None;
+    }
+    let mut d = OpData::new();
+    d.insert("operation".into(), "close_app".into());
+    d.insert("app".into(), arg.into());
+    d.insert("safety_level".into(), "confirm".into());
+    op_with("close_app", d, raw, score)
+}
+
 fn num_word(w: &str) -> Option<f64> {
     Some(match w {
-        "one" => 1.0, "two" => 2.0, "three" => 3.0, "four" => 4.0, "five" => 5.0,
-        "six" => 6.0, "seven" => 7.0, "eight" => 8.0, "nine" => 9.0, "ten" => 10.0,
+        "one" => 1.0,
+        "two" => 2.0,
+        "three" => 3.0,
+        "four" => 4.0,
+        "five" => 5.0,
+        "six" => 6.0,
+        "seven" => 7.0,
+        "eight" => 8.0,
+        "nine" => 9.0,
+        "ten" => 10.0,
         _ => return None,
     })
 }
@@ -397,19 +477,45 @@ fn build_search(t: &str, raw: &str, score: f64, forced_site: Option<&str>) -> Op
     // treat the whole utterance as the query.
     let (q, site) = match re.captures(t) {
         Some(c) => {
-            let q = c.get(1).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+            let q = c
+                .get(1)
+                .map(|m| m.as_str().trim().to_string())
+                .unwrap_or_default();
             let site = forced_site
                 .map(|s| s.to_string())
                 .or_else(|| c.get(2).map(|m| m.as_str().to_lowercase()));
             (q, site)
         }
-        None => (t.trim_end_matches(" please").to_string(), forced_site.map(|s| s.to_string())),
+        None => (
+            t.trim_end_matches(" please").to_string(),
+            forced_site.map(|s| s.to_string()),
+        ),
     };
     if q.is_empty() {
         return None;
     }
     let goal = match site {
-        Some(s) if site_url(&s).is_some() || matches!(s.as_str(), "youtube"|"google"|"github"|"reddit"|"amazon"|"twitter"|"x"|"spotify"|"netflix"|"maps"|"news"|"translate"|"drive"|"gmail"|"wikipedia") => {
+        Some(s)
+            if site_url(&s).is_some()
+                || matches!(
+                    s.as_str(),
+                    "youtube"
+                        | "google"
+                        | "github"
+                        | "reddit"
+                        | "amazon"
+                        | "twitter"
+                        | "x"
+                        | "spotify"
+                        | "netflix"
+                        | "maps"
+                        | "news"
+                        | "translate"
+                        | "drive"
+                        | "gmail"
+                        | "wikipedia"
+                ) =>
+        {
             format!("search for {q} on {s}")
         }
         _ => format!("search for {q} on google"),

@@ -28,12 +28,12 @@ full screen	fullscreen
 exit fullscreen	fullscreen
 
 # ── browser tabs ──
-new tab	new_tab
-open new tab	new_tab
-open a tab	new_tab
-open tab	new_tab
-create tab	new_tab
-new tab please	new_tab
+new tab	web_tab
+open new tab	web_tab
+open a tab	web_tab
+open tab	web_tab
+create tab	web_tab
+new tab please	web_tab
 close tab	close_tab
 close this tab	close_tab
 close the tab	close_tab
@@ -66,14 +66,14 @@ end	go_to_bottom
 page down	page_down
 page up	page_up
 reload	reload
-refresh page	reload
-reload the page	reload
+refresh page	web_reload
+reload the page	web_reload
 refresh	reload
 hard reload	hard_reload
 force reload	hard_reload
-go back	browser_back
+go back	web_back
 browser back	browser_back
-go forward	browser_forward
+go forward	web_forward
 browser forward	browser_forward
 focus address bar	focus_address_bar
 address bar	focus_address_bar
@@ -155,7 +155,7 @@ turn off sound	volume_mute
 turn sound off	volume_mute
 stop sounds	volume_mute
 unmute	unmute
-turn sound back on	volume_mute
+turn sound back on	unmute
 play	media_play_pause
 pause	media_play_pause
 play pause	media_play_pause
@@ -352,7 +352,7 @@ find pizza restaurants	web_task
 search youtube for lofi beats	web_task
 search for rust tutorials on youtube	web_task
 youtube search for funny cats	web_task
-go to google and search for weather	web_task
+go to google and search for weather	launch_app|web_task
 search for laptops on amazon	web_task
 look up flights to paris	web_task
 what's the weather	web_task
@@ -416,9 +416,9 @@ correct this sentence	chat_reflex
 # ── misc / edge cases ──
 please open notepad	launch_app
 hey jarvis open notepad	launch_app
-jarvis close youtube	desktop_press
-close youtube	desktop_press
-close spotify	desktop_press
+jarvis close youtube	close_app
+close youtube	close_app
+close spotify	close_app
 in chrome click the menu	desktop_click
 in notepad type hello there	desktop_type
 desktop status	desktop_status
@@ -494,8 +494,11 @@ new window in chrome	desktop_press
 create a new window	desktop_press
 close the window	close_window
 close this window	close_window
-close chrome window	desktop_press
+close chrome window	close_window
 close the browser window	close_window
+close it	close_window
+close that	close_window
+close everything	close_window
 minimize this window	minimize_window
 maximize this window	maximize_window
 restore this window	maximize_window
@@ -638,14 +641,14 @@ remind me in 1 hour to take out the trash	reminder
 set a reminder for tomorrow	*
 remind me every day at 9	*
 
-# ── multi-step / compound commands (LLM tier) ──
-open notepad and type hello world	launch_app|type
-open chrome and go to gmail	open_url|launch_app
+# ── multi-step / compound commands (compose/LLM tier) ──
+open notepad and type hello world	launch_app|wait|type
+open chrome and go to gmail	launch_app|launch_app
 search youtube for lofi and play the first video	web_task
 turn up the volume and play music	volume_up|media_play_pause
 set a reminder and play some music	*
 close all windows	*
-open 3 tabs	new_tab
+open 3 tabs	new_tab|new_tab|new_tab
 what's the weather and should I bring a jacket	*
 find my resume and email it to john	find_file
 open downloads and sort the files	*

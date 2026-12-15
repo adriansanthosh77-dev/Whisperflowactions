@@ -28,9 +28,15 @@ pub struct Op {
     pub confidence: f64,
 }
 
-fn default_intent() -> String { "pc_action".into() }
-fn default_app() -> String { "pc".into() }
-fn default_confidence() -> f64 { 0.9 }
+fn default_intent() -> String {
+    "pc_action".into()
+}
+fn default_app() -> String {
+    "pc".into()
+}
+fn default_confidence() -> f64 {
+    0.9
+}
 
 impl Op {
     pub fn new(intent: &str, app: &str, target: &str, data: OpData) -> Self {
@@ -67,7 +73,10 @@ impl Op {
     }
 
     pub fn get_f64(&self, key: &str, default: f64) -> f64 {
-        self.data.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+        self.data
+            .get(key)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(default)
     }
 
     pub fn safety(&self) -> &str {

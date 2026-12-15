@@ -1,23 +1,71 @@
 //! agent-desktop wrapper — accessibility-tree UI automation.
 //! Mirrors executors/agent_desktop_executor.py.
 
-use super::cli::{last_json, resolve, run, RunOutput, DEFAULT_TIMEOUT};
-use serde_json::{json, Map, Value};
+use super::cli::{last_json, resolve, run, RunOutput};
+use serde_json::{json, Value};
+use std::path::Path;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 // Browsers have huge AX trees — needs the longer budget Python uses.
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// agent-desktop's `--app` matches the window/app name, not always the
+/// executable name. Try "notepad" before "notepad.exe" (and vice versa) so
+/// composed launch+type plans do not miss the target.
+fn app_candidates(app: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |v: &mut Vec<String>, s: String| {
+        if !v.contains(&s) {
+            v.push(s);
+        }
+    };
+    if let Some(stem) = app.strip_suffix(".exe") {
+        push(&mut out, stem.to_string());
+    }
+    push(&mut out, app.to_string());
+    push(&mut out, format!("{app}.exe"));
+    out
+}
+
 pub struct AgentDesktop {
     bin: Option<String>,
 }
 
+/// Prefer the standalone native engine over the npm/Node shim when it is
+/// installed in the global npm prefix. The CLI protocol is identical; this
+/// removes the Node process from the desktop automation path.
+fn native_agent_desktop() -> Option<String> {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let p = Path::new(&appdata)
+            .join("npm/node_modules/agent-desktop/bin/agent-desktop-win32-x64.exe");
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 impl AgentDesktop {
     pub fn new() -> Self {
-        Self {
-            bin: resolve("AGENT_DESKTOP_BIN", &["agent-desktop", "agent-desktop-win32-x64", "agent-desktop-win32-x64.exe"]),
-        }
+        let env_bin = std::env::var("AGENT_DESKTOP_BIN")
+            .ok()
+            .filter(|p| Path::new(p).is_file());
+        let bin = env_bin.or_else(native_agent_desktop).or_else(|| {
+            resolve(
+                "AGENT_DESKTOP_BIN",
+                &[
+                    "agent-desktop",
+                    "agent-desktop-win32-x64",
+                    "agent-desktop-win32-x64.exe",
+                ],
+            )
+        });
+        Self { bin }
+    }
+
+    pub fn binary(&self) -> Option<&str> {
+        self.bin.as_deref()
     }
 
     pub fn is_available(&self) -> bool {
@@ -42,9 +90,10 @@ impl AgentDesktop {
     fn run_action(&self, args: &[&str], timeout: Duration) -> Value {
         let env = self.run(args, timeout, false);
         let ok = env.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        let needs_headed = !ok
-            && env.to_string().to_lowercase().contains("headed")
-            || env.pointer("/error/code").and_then(|c| c.as_str())
+        let needs_headed = !ok && env.to_string().to_lowercase().contains("headed")
+            || env
+                .pointer("/error/code")
+                .and_then(|c| c.as_str())
                 .map(|c| c.contains("HEADLESS") || c.contains("NOT_ACTIONABLE"))
                 .unwrap_or(false);
         if needs_headed {
@@ -88,6 +137,66 @@ impl AgentDesktop {
         self.run_action(&args, TIMEOUT)
     }
 
+    fn run_stdin(&self, args: &[&str], timeout: Duration, text: &str) -> Value {
+        let Some(bin) = &self.bin else {
+            return json!({"ok": false, "error": {"message": "agent-desktop binary not found"}});
+        };
+        let out = run(bin, args, timeout, Some(text));
+        parse_envelope(out)
+    }
+
+    fn run_action_stdin(&self, args: &[&str], timeout: Duration, text: &str) -> Value {
+        let first = self.run_stdin(args, timeout, text);
+        if first.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return first;
+        }
+        let Some(bin) = &self.bin else {
+            return first;
+        };
+        let mut full: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        full.push("--headed".into());
+        let refs: Vec<&str> = full.iter().map(|s| s.as_str()).collect();
+        let out = run(bin, &refs, timeout, Some(text));
+        parse_envelope(out)
+    }
+
+    /// Type into an app's text field through the accessibility tree:
+    /// find a textfield ref, set-value (or type) it. This is the app-bound
+    /// path; if the app/field is gone it returns ok=false and the caller must
+    /// not fall back to the foreground window (Hermes/other).
+    pub fn type_into_app(&self, app: &str, text: &str) -> Value {
+        let candidates = app_candidates(app);
+        for candidate in &candidates {
+            for role in ["textfield", "document"] {
+                let found = self.run(
+                    &["find", "--app", candidate, "--role", role, "--first"],
+                    TIMEOUT,
+                    false,
+                );
+                if !found.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let ref_id = found
+                    .pointer("/data/match/ref_id")
+                    .or_else(|| found.pointer("/data/matches/0/ref_id"))
+                    .and_then(|v| v.as_str());
+                let Some(ref_id) = ref_id else {
+                    continue;
+                };
+                let sv = self.run_action_stdin(&["set-value", ref_id, "--stdin"], TIMEOUT, text);
+                if sv.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return sv;
+                }
+                let ty = self.run_action_stdin(&["type", ref_id, "--stdin"], TIMEOUT, text);
+                if ty.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return ty;
+                }
+                return ty;
+            }
+        }
+        json!({"ok": false, "error": {"message": format!("No text field found in {app}")}})
+    }
+
     pub fn type_text(&self, app: &str, target: &str, text: &str) -> Value {
         let mut args = vec!["type", "--text", text];
         if !target.is_empty() {
@@ -128,8 +237,11 @@ impl AgentDesktop {
         let env = self.run(&args, Duration::from_secs(15), true);
         env.pointer("/data")
             .and_then(|d| {
-                if d.is_array() { Some(d.clone()) }
-                else { d.get("windows").cloned() }
+                if d.is_array() {
+                    Some(d.clone())
+                } else {
+                    d.get("windows").cloned()
+                }
             })
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
@@ -139,13 +251,18 @@ impl AgentDesktop {
     /// Returns the best node's ref_id or None. Mirrors the Python matcher.
     pub fn find_ref(&self, app: &str, description: &str) -> Option<String> {
         let env = self.snapshot(app);
-        let nodes = env.pointer("/data/nodes")
+        let nodes = env
+            .pointer("/data/nodes")
             .or_else(|| env.pointer("/data/tree"))
             .cloned()
             .unwrap_or(Value::Null);
         let nodes = match nodes {
             Value::Array(a) => a,
-            Value::Object(o) => o.get("nodes").and_then(|n| n.as_array()).cloned().unwrap_or_default(),
+            Value::Object(o) => o
+                .get("nodes")
+                .and_then(|n| n.as_array())
+                .cloned()
+                .unwrap_or_default(),
             _ => return None,
         };
         score_nodes(&nodes, description)
@@ -161,13 +278,15 @@ fn parse_envelope(out: RunOutput) -> Value {
     }
     match last_json(&out.stdout) {
         Some(v) => v,
-        None => json!({"ok": false, "error": {"message": format!("unparseable output: {}", out.stdout.chars().take(300).collect::<String>())}}),
+        None => {
+            json!({"ok": false, "error": {"message": format!("unparseable output: {}", out.stdout.chars().take(300).collect::<String>())}})
+        }
     }
 }
 
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "in", "on", "at", "of", "to", "for", "with", "and", "or",
-    "button", "link", "menu", "item", "field", "box", "app", "window",
+    "the", "a", "an", "in", "on", "at", "of", "to", "for", "with", "and", "or", "button", "link",
+    "menu", "item", "field", "box", "app", "window",
 ];
 
 /// Token-overlap scoring over snapshot nodes — port of find_best's essence.
@@ -186,12 +305,28 @@ fn score_nodes(nodes: &[Value], description: &str) -> Option<String> {
         let name = node.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let role = node.get("role").and_then(|r| r.as_str()).unwrap_or("");
         let hay = format!("{} {}", name.to_lowercase(), role.to_lowercase());
-        let hits = desc_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+        let hits = desc_tokens
+            .iter()
+            .filter(|t| hay.contains(t.as_str()))
+            .count();
         if hits == 0 {
             continue;
         }
         // Prefer interactive roles; penalize unnamed containers.
-        let interactive = matches!(role, "button" | "link" | "menuitem" | "tab" | "checkbox" | "radio" | "edit" | "textfield" | "combobox" | "listitem" | "treeitem");
+        let interactive = matches!(
+            role,
+            "button"
+                | "link"
+                | "menuitem"
+                | "tab"
+                | "checkbox"
+                | "radio"
+                | "edit"
+                | "textfield"
+                | "combobox"
+                | "listitem"
+                | "treeitem"
+        );
         if !interactive && name.is_empty() {
             continue;
         }
@@ -199,7 +334,12 @@ fn score_nodes(nodes: &[Value], description: &str) -> Option<String> {
         if node.get("ref_id").is_none() && node.get("ref").is_none() {
             continue;
         }
-        let rid = node.get("ref_id").or_else(|| node.get("ref")).and_then(|r| r.as_str()).unwrap_or("").to_string();
+        let rid = node
+            .get("ref_id")
+            .or_else(|| node.get("ref"))
+            .and_then(|r| r.as_str())
+            .unwrap_or("")
+            .to_string();
         if rid.is_empty() {
             continue;
         }

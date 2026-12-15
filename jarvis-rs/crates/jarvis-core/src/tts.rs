@@ -20,9 +20,16 @@ fn voice_name() -> String {
 /// thread. Creating a WASAPI stream per utterance costs ~100-500 ms — that
 /// was the "Yes?" lag. Playback requests are queued as WAV bytes and played
 /// sequentially, which also prevents overlapping speech.
-static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
-    std::sync::OnceLock::new();
+static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> = std::sync::OnceLock::new();
 static PLAYER_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the most recent queued clip finished playing. The wake loop uses
+/// this to avoid hearing JARVIS's own TTS reply as a follow-up command.
+static LAST_PLAY_END: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Timestamp of the end of the last played clip, if any.
+pub fn last_playback_end() -> Option<std::time::Instant> {
+    *LAST_PLAY_END.lock().unwrap()
+}
 
 fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
     if PLAYER_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -55,6 +62,7 @@ fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
                     Ok(dec) => {
                         sink.append(dec);
                         sink.sleep_until_end();
+                        *LAST_PLAY_END.lock().unwrap() = Some(std::time::Instant::now());
                     }
                     Err(e) => eprintln!("[tts] decode failed: {e}"),
                 }
@@ -93,7 +101,10 @@ pub(crate) fn play_wav(bytes: &[u8]) -> Result<(), String> {
     if out.code == Some(0) {
         Ok(())
     } else {
-        Err(format!("playback failed: {}", out.stderr.chars().take(200).collect::<String>()))
+        Err(format!(
+            "playback failed: {}",
+            out.stderr.chars().take(200).collect::<String>()
+        ))
     }
 }
 
@@ -118,7 +129,10 @@ pub fn speak(text: &str) -> bool {
     if text.trim().is_empty() {
         return false;
     }
-    match env::var("JARVIS_TTS").unwrap_or_else(|_| "auto".into()).as_str() {
+    match env::var("JARVIS_TTS")
+        .unwrap_or_else(|_| "auto".into())
+        .as_str()
+    {
         "pocket" => {
             if crate::tts_sherpa::speak_pocket(text).is_ok() {
                 return true;
@@ -158,6 +172,7 @@ pub fn speak(text: &str) -> bool {
     true
 }
 
+#[allow(deprecated)]
 fn edge_speak(text: &str) -> Result<(), String> {
     use msedge_tts::tts::SpeechConfig;
     // rustls can't auto-pick a CryptoProvider with multiple backends enabled.
@@ -170,7 +185,9 @@ fn edge_speak(text: &str) -> Result<(), String> {
         volume: 0,
     };
     let mut client = msedge_tts::tts::client::connect().map_err(|e| e.to_string())?;
-    let audio = client.synthesize(text, &config).map_err(|e| e.to_string())?;
+    let audio = client
+        .synthesize(text, &config)
+        .map_err(|e| e.to_string())?;
     if audio.audio_bytes.is_empty() {
         return Err("empty audio".into());
     }
@@ -218,15 +235,13 @@ pub fn speak_yes() {
             let _ = play_wav(&bytes);
         });
     } else {
-        std::thread::spawn(|| {
-            match crate::tts_sherpa::synth_supertonic("Yes?") {
-                Ok(wav) => {
-                    let _ = YES_CLIP.set(wav.clone());
-                    let _ = play_wav(&wav);
-                }
-                Err(_) => {
-                    speak("Yes?");
-                }
+        std::thread::spawn(|| match crate::tts_sherpa::synth_supertonic("Yes?") {
+            Ok(wav) => {
+                let _ = YES_CLIP.set(wav.clone());
+                let _ = play_wav(&wav);
+            }
+            Err(_) => {
+                speak("Yes?");
             }
         });
     }
@@ -248,7 +263,8 @@ fn chime_wav(notes: &[(f32, u32)], gain: f32) -> Vec<u8> {
         for i in 0..n {
             // 8 ms raised-cosine attack + exponential decay — no clicks.
             let t = i as f32 / RATE as f32;
-            let attack = ((i as f32 / (RATE as f32 * 0.008)).min(1.0) * std::f32::consts::FRAC_PI_2).sin();
+            let attack =
+                ((i as f32 / (RATE as f32 * 0.008)).min(1.0) * std::f32::consts::FRAC_PI_2).sin();
             let env = attack * (-3.0 * t / (dur_ms as f32 / 1000.0)).exp();
             let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * gain;
             pcm.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);

@@ -10,12 +10,13 @@
 
 use sherpa_onnx::{
     KeywordSpotter, KeywordSpotterConfig, LinearResampler, OfflineRecognizer,
-    OfflineRecognizerConfig, OfflineTransducerModelConfig, OnlineModelConfig,
-    OnlineRecognizer, OnlineRecognizerConfig, OnlineTransducerModelConfig,
-    SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+    OfflineRecognizerConfig, OfflineTransducerModelConfig, OnlineModelConfig, OnlineRecognizer,
+    OnlineRecognizerConfig, OnlineTransducerModelConfig, SileroVadModelConfig, VadModelConfig,
+    VoiceActivityDetector,
 };
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::exec::PcExecutor;
@@ -88,8 +89,7 @@ fn pick_model(dir: &PathBuf, prefix: &str) -> Option<String> {
 
 /// KWS pack dir: JARVIS_KWS_PACK=<substring> overrides the default zh-en pack.
 fn kws_pack_dir(models: &PathBuf) -> Option<PathBuf> {
-    let pref = std::env::var("JARVIS_KWS_PACK")
-        .unwrap_or_else(|_| "kws-zipformer-zh-en".into());
+    let pref = std::env::var("JARVIS_KWS_PACK").unwrap_or_else(|_| "kws-zipformer-zh-en".into());
     find_dir(models, &pref)
 }
 
@@ -127,12 +127,14 @@ fn kws_config(kws_dir: &PathBuf) -> Result<KeywordSpotterConfig, String> {
     };
     cfg.keywords_buf = Some(kws_keywords(&pack_name));
     cfg.keywords_threshold = std::env::var("KWS_THRESHOLD")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(0.15);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.15);
     Ok(cfg)
 }
 
 struct Asr {
-    recognizer: OfflineRecognizer,
+    recognizer: Arc<Mutex<OfflineRecognizer>>,
     vad: VoiceActivityDetector,
     kws: KeywordSpotter,
     /// Streaming zipformer ASR — the primary transcriber in the wake loop
@@ -172,8 +174,7 @@ fn online_config(dir: &PathBuf) -> Result<OnlineRecognizerConfig, String> {
 
 fn load(with_online: bool) -> Result<Asr, String> {
     let models = models_dir().ok_or("models dir not found")?;
-    let kws_dir = kws_pack_dir(&models)
-        .ok_or("KWS model pack not found under models/")?;
+    let kws_dir = kws_pack_dir(&models).ok_or("KWS model pack not found under models/")?;
     let asr_dir = find_dir(&models, "parakeet-unified")
         .or_else(|| find_dir(&models, "parakeet-tdt"))
         .ok_or("Parakeet ASR pack not found under models/")?;
@@ -206,16 +207,20 @@ fn load(with_online: bool) -> Result<Asr, String> {
     asr_cfg.model_config.tokens = Some(f(&asr_dir, "tokens.txt"));
     asr_cfg.model_config.model_type = Some("nemo_transducer".into());
     asr_cfg.model_config.num_threads = 4;
-    let recognizer = OfflineRecognizer::create(&asr_cfg).ok_or("ASR create failed")?;
+    let recognizer = Arc::new(Mutex::new(
+        OfflineRecognizer::create(&asr_cfg).ok_or("ASR create failed")?,
+    ));
 
     // --- Streaming KWS (zipformer, ARPAbet "hey jarvis") ---
     // Runs on the same 16 kHz stream as the VAD and fires ~100-300 ms after
     // the keyword ends — long before the VAD segment closes. This is the
     // primary wake gate; transcript matching is the fallback.
     let kws_cfg = kws_config(&kws_dir)?;
-    eprintln!("[wake] kws pack={} threshold={}",
+    eprintln!(
+        "[wake] kws pack={} threshold={}",
         kws_dir.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-        kws_cfg.keywords_threshold);
+        kws_cfg.keywords_threshold
+    );
     let kws = KeywordSpotter::create(&kws_cfg).ok_or("KWS create failed")?;
 
     // --- Streaming ASR (zipformer-en) — emits partial text while you speak
@@ -224,7 +229,9 @@ fn load(with_online: bool) -> Result<Asr, String> {
     // or JARVIS_WAKE_STREAMING=0, or when the pack is absent.
     let want_online = with_online
         && !std::env::var("JARVIS_WAKE_ASR_ONLY").is_ok()
-        && std::env::var("JARVIS_WAKE_STREAMING").map(|v| v != "0").unwrap_or(true);
+        && std::env::var("JARVIS_WAKE_STREAMING")
+            .map(|v| v != "0")
+            .unwrap_or(true);
     let online = if want_online {
         // Prefer the accurate 2023-06-26 pack; JARVIS_STREAM_PACK=<substring>
         // overrides, and any other streaming-zipformer-en pack is the fallback.
@@ -246,7 +253,10 @@ fn load(with_online: bool) -> Result<Asr, String> {
     } else {
         None
     };
-    eprintln!("[wake] streaming ASR: {}", if online.is_some() { "on" } else { "off" });
+    eprintln!(
+        "[wake] streaming ASR: {}",
+        if online.is_some() { "on" } else { "off" }
+    );
 
     Ok(Asr {
         recognizer,
@@ -256,32 +266,155 @@ fn load(with_online: bool) -> Result<Asr, String> {
     })
 }
 
-/// Transcribe a 16 kHz WAV file with Parakeet — diagnostic for mic quality.
+/// Transcribe a WAV file — cloud ASR when configured (JARVIS_COMMAND_ASR),
+/// else local Parakeet. Diagnostic for mic quality / cloud backend testing.
 pub fn transcribe_file(path: &str) -> Result<String, String> {
-    let asr = load(false)?;
     let wave = sherpa_onnx::Wave::read(path).ok_or("read wav failed")?;
     let mut samples = wave.samples().to_vec();
     if wave.sample_rate() != SAMPLE_RATE {
-        // naive decimation only supports integer ratios; reject otherwise
-        let ratio = wave.sample_rate() as f64 / SAMPLE_RATE as f64;
-        if ratio.fract() != 0.0 {
-            return Err(format!("unsupported resample {} -> {SAMPLE_RATE}", wave.sample_rate()));
-        }
-        let r = ratio as usize;
-        samples = samples.iter().step_by(r).copied().collect();
+        let rs = LinearResampler::create(wave.sample_rate() as i32, SAMPLE_RATE)
+            .ok_or("resampler")?;
+        samples = rs.resample(&samples, true);
     }
+    if let Some(t) = crate::cloud_asr::transcribe(&samples) {
+        return Ok(t);
+    }
+    let asr = load(false)?;
     transcribe(&asr, &samples).ok_or_else(|| "no speech recognized".into())
 }
 
+/// Benchmark local Parakeet vs configured cloud ASR on a WAV file.
+/// `jarvis bench-asr <file.wav> [iters]` — models load once, then each
+/// decoder runs `iters` times; reports median ms.
+pub fn bench_file(path: &str, iters: usize) -> Result<String, String> {
+    let iters = iters.max(1);
+    let wave = sherpa_onnx::Wave::read(path).ok_or("read wav failed")?;
+    let mut samples = wave.samples().to_vec();
+    if wave.sample_rate() != SAMPLE_RATE {
+        let rs = LinearResampler::create(wave.sample_rate() as i32, SAMPLE_RATE)
+            .ok_or("resampler")?;
+        samples = rs.resample(&samples, true);
+    }
+    let dur = samples.len() as f32 / SAMPLE_RATE as f32;
+    let mut out = format!("audio: {dur:.2}s (src {} Hz)\n", wave.sample_rate());
+
+    let asr = load(false)?;
+    let mut lt: Vec<f32> = Vec::new();
+    let mut last_local = String::new();
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        match transcribe(&asr, &samples) {
+            Some(t) => {
+                last_local = t;
+                lt.push(t0.elapsed().as_secs_f32() * 1000.0);
+            }
+            None => break,
+        }
+    }
+    lt.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = lt.get(lt.len() / 2).copied().unwrap_or(0.0);
+    out += &format!(
+        "local parakeet: median {med:.0}ms over {} iters -> {last_local:?}\n",
+        lt.len()
+    );
+
+    match crate::cloud_asr::provider() {
+        Some(p) => {
+            let mut ct: Vec<f32> = Vec::new();
+            let mut last_cloud = String::new();
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                if let Some(t) = crate::cloud_asr::transcribe(&samples) {
+                    last_cloud = t;
+                }
+                ct.push(t0.elapsed().as_secs_f32() * 1000.0);
+            }
+            ct.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = ct.get(ct.len() / 2).copied().unwrap_or(0.0);
+            out += &format!(
+                "cloud {}: median {med:.0}ms over {} iters -> {last_cloud:?}\n",
+                p.label(),
+                ct.len()
+            );
+        }
+        None => out += "cloud: not configured (set GROQ_API_KEY / AZURE_SPEECH_KEY)\n",
+    }
+    Ok(out)
+}
+
 fn transcribe(asr: &Asr, samples: &[f32]) -> Option<String> {
-    let stream = asr.recognizer.create_stream();
+    let rec = asr.recognizer.lock().unwrap_or_else(|e| e.into_inner());
+    let stream = rec.create_stream();
     stream.accept_waveform(SAMPLE_RATE, samples);
-    asr.recognizer.decode(&stream);
-    stream.get_result().map(|r| r.text).filter(|t| !t.trim().is_empty())
+    rec.decode(&stream);
+    stream
+        .get_result()
+        .map(|r| r.text)
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// Off-thread Parakeet worker. The audio loop must never block on a long VAD
+/// segment — while it decodes, the KWS/online streams stop seeing audio and
+/// wake words are missed (the bug this replaces). Segments go in here;
+/// transcripts come back in order.
+fn transcribe_worker(
+    recognizer: Arc<Mutex<OfflineRecognizer>>,
+    seg_rx: mpsc::Receiver<(Vec<f32>, bool)>,
+    resp_tx: mpsc::Sender<(String, f32)>,
+) {
+    let cloud = crate::cloud_asr::provider();
+    while let Ok((audio, cloud_ok)) = seg_rx.recv() {
+        // Cloud ASR only for command-relevant segments (listen window armed,
+        // recent KWS hit, or ASR-only wake mode) — idle room noise stays on
+        // free local Parakeet so it doesn't burn the Groq/Azure quota.
+        // Local Parakeet is also the fallback on any cloud failure.
+        let mut text = if cloud_ok {
+            cloud
+                .and_then(|_| crate::cloud_asr::transcribe(&audio))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if text.is_empty() {
+            text = {
+                let rec = recognizer.lock().unwrap_or_else(|e| e.into_inner());
+                let stream = rec.create_stream();
+                stream.accept_waveform(SAMPLE_RATE, &audio);
+                rec.decode(&stream);
+                stream
+                    .get_result()
+                    .map(|r| r.text.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_default()
+            };
+        }
+        let dur = audio.len() as f32 / SAMPLE_RATE as f32;
+        if resp_tx.send((text, dur)).is_err() {
+            break;
+        }
+    }
+}
+
+fn drain_transcripts(
+    resp_rx: &mut mpsc::Receiver<(String, f32)>,
+    phase: &mut Phase,
+    acked: &mut bool,
+    last_kws_hit: &mut Instant,
+    cmd_tx: &mpsc::Sender<String>,
+    asr_only: bool,
+) {
+    while let Ok((text, dur)) = resp_rx.try_recv() {
+        if text.is_empty() {
+            eprintln!("[wake] segment {dur:.2}s — no text");
+        } else {
+            eprintln!("[wake] heard ({dur:.2}s): {text}");
+            handle_utterance(text, phase, acked, last_kws_hit, cmd_tx, asr_only);
+        }
+    }
 }
 
 /// Start the mic capture thread. Returns (sample_rate, receiver).
-fn start_mic() -> Result<(u32, mpsc::Receiver<Vec<f32>>), String> {
+pub(crate) fn start_mic() -> Result<(u32, mpsc::Receiver<Vec<f32>>), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     // JARVIS_MIC=<substring> picks an input device by name; default is the
@@ -345,9 +478,7 @@ fn start_mic() -> Result<(u32, mpsc::Receiver<Vec<f32>>), String> {
                 .build_input_stream(
                     &config,
                     move |data: &[i16], _| {
-                        let _ = tx2.send(
-                            data.iter().map(|s| *s as f32 / 32768.0).collect(),
-                        );
+                        let _ = tx2.send(data.iter().map(|s| *s as f32 / 32768.0).collect());
                     },
                     err_fn,
                     None,
@@ -383,6 +514,14 @@ pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let asr = load(true)?;
     eprintln!("[wake] models loaded in {:.1}s", t0.elapsed().as_secs_f32());
+    eprintln!("[wake] {}", crate::cloud_asr::status());
+    crate::context::spawn_sampler();
+
+    // Parakeet decodes off the audio loop; the loop keeps feeding KWS/online.
+    let (seg_tx, seg_rx) = mpsc::sync_channel::<(Vec<f32>, bool)>(4);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<(String, f32)>();
+    let worker_rec = asr.recognizer.clone();
+    std::thread::spawn(move || transcribe_worker(worker_rec, seg_rx, resp_tx));
 
     let (mic_rate, rx) = start_mic()?;
     eprintln!("[wake] mic @ {mic_rate} Hz — say \"hey jarvis\"");
@@ -400,9 +539,14 @@ pub fn run() -> Result<(), String> {
     // Commands queue and execute in order.
     let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        let executor = PcExecutor::new();
+        let mut worker = CommandWorker {
+            executor: PcExecutor::new(),
+            last_ops: Vec::new(),
+            last_launch: None,
+            last_launch_app: None,
+        };
         for text in cmd_rx.iter() {
-            run_command(&executor, &text);
+            worker.run(&text);
         }
     });
     let kws_stream = asr.kws.create_stream();
@@ -429,7 +573,7 @@ pub fn run() -> Result<(), String> {
     let asr_only = std::env::var("JARVIS_WAKE_ASR_ONLY").is_ok();
     let mut last_kws_hit = Instant::now() - Duration::from_secs(3600);
     let mut acked = false; // "Yes?" already spoken for the current window
-    // Optional: dump the first ~8 s of resampled mic audio for verification.
+                           // Optional: dump the first ~8 s of resampled mic audio for verification.
     let dump_path = std::env::var("JARVIS_WAKE_DUMP").ok();
     let mut dump_buf: Vec<f32> = Vec::new();
     let mut dump_done = dump_path.is_none();
@@ -449,6 +593,14 @@ pub fn run() -> Result<(), String> {
                         phase = Phase::Idle;
                     }
                 }
+                drain_transcripts(
+                    &mut resp_rx,
+                    &mut phase,
+                    &mut acked,
+                    &mut last_kws_hit,
+                    &cmd_tx,
+                    asr_only,
+                );
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("mic closed".into()),
@@ -593,38 +745,52 @@ pub fn run() -> Result<(), String> {
             // transcribes everything but gates ambiguous variants below.
             let in_listening = matches!(phase, Phase::Listening { .. });
             let kws_recent = last_kws_hit.elapsed() < Duration::from_millis(1500);
-            let do_asr = in_listening
-                || asr_only
-                || (!kws_only || kws_recent);
-            let text = if do_asr {
-                transcribe(&asr, &audio)
-            } else {
-                None
-            };
-            let Some(text) = text else {
-                if !do_asr {
-                    eprintln!("[wake] segment {seg_dur:.2}s — skipped (kws idle)");
-                } else {
-                    eprintln!("[wake] segment {seg_dur:.2}s — no text");
-                }
+            let do_asr = in_listening || asr_only || (!kws_only || kws_recent);
+            if !do_asr {
+                eprintln!("[wake] segment {seg_dur:.2}s — skipped (kws idle)");
                 continue;
-            };
-            eprintln!("[wake] heard ({seg_dur:.2}s): {text}");
-            handle_utterance(
-                text,
-                &mut phase,
-                &mut acked,
-                &mut last_kws_hit,
-                &cmd_tx,
-                asr_only,
-            );
+            }
+            // Offload the decode; never block the audio loop on Parakeet.
+            // cloud_ok marks command-relevant segments (listen window armed,
+            // recent KWS hit, or ASR-only wake) so cloud ASR skips idle noise.
+            let cloud_ok = in_listening || kws_recent || asr_only;
+            if seg_tx.try_send((audio, cloud_ok)).is_err() {
+                eprintln!("[wake] transcript queue full — dropped segment");
+            }
         }
+        drain_transcripts(
+            &mut resp_rx,
+            &mut phase,
+            &mut acked,
+            &mut last_kws_hit,
+            &cmd_tx,
+            asr_only,
+        );
         // Listening timeout while audio still flows.
         if let Phase::Listening { deadline } = phase {
             if Instant::now() > deadline {
                 eprintln!("[wake] command timeout — re-arming");
                 phase = Phase::Idle;
             }
+        }
+    }
+}
+
+/// Post-command follow-up window: after a command executes, stay in
+/// Listening for JARVIS_FOLLOWUP_SECS (default 30, 0 disables) so
+/// "open youtube" → "close it" / "type ..." works without re-saying the
+/// wake word. 5s is too short for real pauses and for a queued command that
+/// is still waiting behind a slow executor step.
+fn followup_or_idle() -> Phase {
+    let secs = std::env::var("JARVIS_FOLLOWUP_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(30.0);
+    if secs <= 0.0 {
+        Phase::Idle
+    } else {
+        Phase::Listening {
+            deadline: Instant::now() + Duration::from_secs_f64(secs),
         }
     }
 }
@@ -640,6 +806,22 @@ fn handle_utterance(
     cmd_tx: &mpsc::Sender<String>,
     asr_only: bool,
 ) {
+    // JARVIS's own TTS reply gets picked up by the mic — don't let it
+    // become a follow-up "command". The mic hears the reply ~0.4 s after
+    // playback ends (VAD trailing silence), so a 1 s grace covers it.
+    if let Phase::Listening { deadline } = &*phase {
+        if let Some(end) = tts::last_playback_end() {
+            if end.elapsed() < Duration::from_millis(1000) {
+                eprintln!("[wake] ignored self-speech utterance");
+                // Re-arm so the user still has a window after JARVIS finishes.
+                let ext = Instant::now() + Duration::from_secs(5);
+                if ext > *deadline {
+                    *phase = Phase::Listening { deadline: ext };
+                }
+                return;
+            }
+        }
+    }
     match *phase {
         Phase::Idle => {
             if let Some((cmd, strong)) = wake_split(&text) {
@@ -662,6 +844,9 @@ fn handle_utterance(
                 } else {
                     let _ = cmd_tx.send(cmd);
                     *acked = false;
+                    // Inline "hey jarvis open youtube" — keep a short
+                    // follow-up window for "close it" style replies.
+                    *phase = followup_or_idle();
                 }
             }
         }
@@ -682,7 +867,9 @@ fn handle_utterance(
             } else {
                 let _ = cmd_tx.send(text);
             }
-            *phase = Phase::Idle;
+            // Follow-up window instead of dropping straight to Idle —
+            // consecutive commands don't each need the wake word.
+            *phase = followup_or_idle();
             *acked = false;
         }
     }
@@ -698,7 +885,9 @@ fn handle_utterance(
 fn wake_split(text: &str) -> Option<(String, bool)> {
     let lower = text.to_lowercase();
     // Strong variants: safe to match anywhere.
-    for v in ["jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jilis", "jarvis's"] {
+    for v in [
+        "jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jilis", "jarvis's",
+    ] {
         if let Some(idx) = find_word(&lower, v) {
             return Some((clean_remainder(&text[idx + v.len()..]), true));
         }
@@ -708,8 +897,12 @@ fn wake_split(text: &str) -> Option<(String, bool)> {
         if let Some(idx) = find_word(&lower, v) {
             let prefix = &lower[..idx];
             let window = &prefix[prefix.len().saturating_sub(20)..];
-            if window.contains("hey") || window.contains("okay") || window.contains("ok ")
-                || window.contains("hi ") || window.trim().is_empty() || prefix.trim().is_empty()
+            if window.contains("hey")
+                || window.contains("okay")
+                || window.contains("ok ")
+                || window.contains("hi ")
+                || window.trim().is_empty()
+                || prefix.trim().is_empty()
             {
                 return Some((clean_remainder(&text[idx + v.len()..]), false));
             }
@@ -723,8 +916,8 @@ fn wake_split(text: &str) -> Option<(String, bool)> {
 /// i.e. a bare "hey jarvis" with no inline command.
 fn clean_remainder(rest: &str) -> String {
     const WAKE_WORDS: &[&str] = &[
-        "jarvis", "javis", "javes", "jilis", "jarviz", "jervis", "jarvid", "charis",
-        "service", "travis", "hijab", "hey", "okay", "ok", "hi", "hello", "yo",
+        "jarvis", "javis", "javes", "jilis", "jarviz", "jervis", "jarvid", "charis", "service",
+        "travis", "hijab", "hey", "okay", "ok", "hi", "hello", "yo",
     ];
     let words: Vec<&str> = rest
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -745,8 +938,7 @@ fn find_word(hay: &str, needle: &str) -> Option<usize> {
         let idx = start + i;
         let before_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphabetic();
         let after = idx + needle.len();
-        let after_ok = after >= hay.len()
-            || !hay.as_bytes()[after].is_ascii_alphabetic();
+        let after_ok = after >= hay.len() || !hay.as_bytes()[after].is_ascii_alphabetic();
         if before_ok && after_ok {
             return Some(idx);
         }
@@ -765,7 +957,10 @@ pub fn stream_file(path: &str) -> Result<(), String> {
     let dir = find_dir(&models, &pref)
         .or_else(|| find_dir(&models, "streaming-zipformer-en"))
         .ok_or("streaming ASR pack not found")?;
-    eprintln!("[stream-test] pack={}", dir.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+    eprintln!(
+        "[stream-test] pack={}",
+        dir.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+    );
     let rec = OnlineRecognizer::create(&online_config(&dir)?).ok_or("stream ASR create failed")?;
     let stream = rec.create_stream();
     let wave = sherpa_onnx::Wave::read(path).ok_or("cannot read wav")?;
@@ -815,15 +1010,18 @@ pub fn stream_file(path: &str) -> Result<(), String> {
 /// Usage: jarvis wake-test <file.wav>
 pub fn test_file(path: &str) -> Result<(), String> {
     let models = models_dir().ok_or("models dir not found")?;
-    let kws_dir = kws_pack_dir(&models)
-        .ok_or("KWS model pack not found")?;
+    let kws_dir = kws_pack_dir(&models).ok_or("KWS model pack not found")?;
     let cfg = kws_config(&kws_dir)?;
     eprintln!("threshold={}", cfg.keywords_threshold);
     let kws = KeywordSpotter::create(&cfg).ok_or("KWS create failed")?;
     let stream = kws.create_stream();
 
     let wave = sherpa_onnx::Wave::read(path).ok_or("cannot read wav")?;
-    eprintln!("wav: {} Hz, {} samples", wave.sample_rate(), wave.samples().len());
+    eprintln!(
+        "wav: {} Hz, {} samples",
+        wave.sample_rate(),
+        wave.samples().len()
+    );
     let samples: Vec<f32> = if wave.sample_rate() == SAMPLE_RATE {
         wave.samples().to_vec()
     } else {
@@ -831,7 +1029,11 @@ pub fn test_file(path: &str) -> Result<(), String> {
         r.resample(wave.samples(), true)
     };
     // Feed in 100 ms chunks like live audio.
-    let chunk = if std::env::var("KWS_TINY_CHUNKS").is_ok() { SAMPLE_RATE as usize / 100 } else { (SAMPLE_RATE as usize) / 10 };
+    let chunk = if std::env::var("KWS_TINY_CHUNKS").is_ok() {
+        SAMPLE_RATE as usize / 100
+    } else {
+        (SAMPLE_RATE as usize) / 10
+    };
     let mut hits = 0;
     for c in samples.chunks(chunk.max(1)) {
         stream.accept_waveform(SAMPLE_RATE, c);
@@ -860,27 +1062,98 @@ pub fn test_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_command(executor: &PcExecutor, text: &str) {
-    let ops = crate::plan(text);
-    if ops.is_empty() {
-        tts::speak_async("I didn't catch a command.");
-        return;
-    }
-    let mut all_ok = true;
-    for op in &ops {
-        let operation = op.operation();
-        let (ok, msg) = executor.execute(op);
-        all_ok &= ok;
-        eprintln!(
-            "[wake] {operation}: {}",
-            if ok { "ok".to_string() } else { format!("fail — {msg}") }
+struct CommandWorker {
+    executor: PcExecutor,
+    last_ops: Vec<crate::op::Op>,
+    last_launch: Option<Instant>,
+    last_launch_app: Option<String>,
+}
+
+impl CommandWorker {
+    fn run(&mut self, text: &str) {
+        // Fire any due reminders before handling the new command.
+        for due in crate::memory::due_reminders() {
+            tts::speak_async(&format!("Reminder: {due}"));
+        }
+        let (tier, planned) = crate::plan_with_tier(text);
+        if planned.is_empty() {
+            tts::speak_async("I didn't catch a command.");
+            self.last_ops.clear();
+            self.last_launch = None;
+            return;
+        }
+        let is_chat = planned.first().map(|o| o.operation()).as_deref() == Some("chat");
+        let mut ops = planned.clone();
+        // Follow-up typing after a fresh app launch: give the window a moment
+        // to take focus before the keystrokes go out. The composed
+        // "open X and type Y" path already carries its own wait.
+        let is_type = matches!(
+            ops.first().map(|o| o.operation()).as_deref(),
+            Some("type" | "desktop_type")
         );
-    }
-    // Earcon instead of a spoken "Done" — ascending chime on success,
-    // low buzz if any op failed.
-    tts::chime(all_ok);
-    if ops.first().map(|o| o.operation()).as_deref() == Some("chat") {
-        tts::speak_async("I'm still learning that one.");
+        let prev_launch_app = self.last_launch_app.clone();
+        let fresh_launch = self
+            .last_launch
+            .map_or(false, |t| t.elapsed() < Duration::from_secs(300));
+        if is_type {
+            // Bind a follow-up type to the app launched last time, and use
+            // the app-targeted executor. If that app is closed, the exec
+            // fails instead of typing into whatever window is focused
+            // (e.g. Hermes). An explicit app in the plan wins.
+            let has_prev_launch = prev_launch_app.is_some();
+            if let Some(app) = prev_launch_app {
+                if let Some(op) = ops.first_mut() {
+                    let has_app = op.get_str("app").map(|a| !a.is_empty()).unwrap_or(false);
+                    if !has_app {
+                        op.data.insert("app".into(), app.into());
+                    }
+                }
+            }
+            if has_prev_launch && fresh_launch && !ops.iter().any(|o| o.operation() == "wait") {
+                ops.insert(0, crate::validate::wait_op(1.5, text));
+            }
+        }
+        eprintln!(
+            "[wake] plan ({} ops): {}",
+            ops.len(),
+            ops.iter()
+                .map(|o| o.operation())
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let mut all_ok = true;
+        for op in &ops {
+            let operation = op.operation();
+            let (ok, msg) = self.executor.execute(op);
+            all_ok &= ok;
+            eprintln!(
+                "[wake] {operation}: {}",
+                if ok {
+                    "ok".to_string()
+                } else {
+                    format!("fail — {msg}")
+                }
+            );
+        }
+        // Learn: promote successful slow-path plans into reflexes so the
+        // next occurrence replays instantly.
+        if all_ok && crate::reflex::is_learnable(tier) {
+            crate::reflex::record(text, &planned, tier);
+        }
+        // Earcon instead of a spoken "Done" — ascending chime on success,
+        // low buzz if any op failed.
+        tts::chime(all_ok);
+        if is_chat {
+            tts::speak_async("I'm still learning that one.");
+        }
+        let last_launch_op = ops.iter().rev().find(|o| o.operation() == "launch_app");
+        if let Some(op) = last_launch_op {
+            self.last_launch = Some(Instant::now());
+            if let Some(app) = op.get_str("app") {
+                self.last_launch_app = Some(app);
+            }
+        }
+        self.last_ops = ops;
     }
 }
 
@@ -907,4 +1180,73 @@ fn write_wav16(path: &str, samples: &[f32], rate: i32) -> bool {
     std::fs::File::create(path)
         .and_then(|mut f| f.write_all(&w))
         .is_ok()
+}
+
+#[cfg(test)]
+mod followup_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::process::Command;
+
+    fn ad_bin() -> String {
+        std::env::var("AGENT_DESKTOP_BIN").unwrap_or_else(|_| {
+                r"C:/Users/cw_63/AppData/Roaming/npm/node_modules/agent-desktop/bin/agent-desktop-win32-x64.exe".into()
+            })
+    }
+
+    fn notepad_values() -> Vec<String> {
+        let Ok(out) = Command::new(ad_bin())
+            .args(["snapshot", "--app", "notepad", "--interactive-only"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return Vec::new();
+        };
+        fn walk(n: &Value, out: &mut Vec<String>) {
+            if n.get("role").and_then(|r| r.as_str()) == Some("textfield") {
+                if let Some(v) = n.get("value").and_then(|v| v.as_str()) {
+                    out.push(v.to_string());
+                }
+            }
+            if let Some(arr) = n.as_array() {
+                for x in arr {
+                    walk(x, out);
+                }
+            }
+            if let Some(obj) = n.as_object() {
+                for val in obj.values() {
+                    walk(val, out);
+                }
+            }
+        }
+        let mut vals = Vec::new();
+        walk(&v, &mut vals);
+        vals
+    }
+
+    #[test]
+    #[ignore = "requires Notepad and agent-desktop"]
+    fn follow_up_type_targets_last_launch() {
+        let _ = Command::new("taskkill")
+            .args(["/IM", "notepad.exe", "/F"])
+            .output();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut worker = CommandWorker {
+            executor: PcExecutor::new(),
+            last_ops: Vec::new(),
+            last_launch: None,
+            last_launch_app: None,
+        };
+        worker.run("open notepad");
+        worker.run("type hello from worker");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let vals = notepad_values();
+        eprintln!("notepad values: {vals:?}");
+        assert!(
+            vals.iter().any(|v| v.contains("hello from worker")),
+            "follow-up type did not land in Notepad: {vals:?}"
+        );
+    }
 }
