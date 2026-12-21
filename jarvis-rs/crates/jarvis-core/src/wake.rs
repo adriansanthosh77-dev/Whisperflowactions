@@ -669,13 +669,13 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                             tts::speak_yes();
                             acked = true;
                             phase = Phase::Listening {
-                                deadline: Instant::now() + Duration::from_secs(10),
+                                deadline: Instant::now() + Duration::from_secs(15),
                             };
                         }
                         Phase::Listening { .. } => {
                             // Repeated wake inside the window — extend it.
                             phase = Phase::Listening {
-                                deadline: Instant::now() + Duration::from_secs(10),
+                                deadline: Instant::now() + Duration::from_secs(15),
                             };
                         }
                     }
@@ -709,7 +709,7 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                             acked = true;
                         }
                         phase = Phase::Listening {
-                            deadline: Instant::now() + Duration::from_secs(10),
+                            deadline: Instant::now() + Duration::from_secs(15),
                         };
                     }
                 }
@@ -800,6 +800,9 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
             if Instant::now() > deadline {
                 eprintln!("[wake] command timeout — re-arming");
                 phase = Phase::Idle;
+                // Next wake must speak "Yes?" again — acked only tracks
+                // whether the current armed window already greeted.
+                acked = false;
             }
         }
     }
@@ -814,7 +817,12 @@ fn is_short_command(text: &str) -> bool {
         "mute",
         "unmute",
         "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "sure",
         "no",
+        "nope",
         "okay",
         "ok",
         "done",
@@ -894,14 +902,19 @@ fn handle_utterance(
     // JARVIS's own TTS reply gets picked up by the mic — don't let it
     // become a follow-up "command". The mic hears the reply ~0.4 s after
     // playback ends (VAD trailing silence), so a 1 s grace covers it.
-    if let Phase::Listening { deadline } = &*phase {
-        if let Some(end) = tts::last_playback_end() {
-            if end.elapsed() < Duration::from_millis(1000) {
-                eprintln!("[wake] ignored self-speech utterance");
-                cmdlog::discarded(&text, "jarvis self-speech", source, dur);
-                // The window stays open; don't extend it past its deadline.
-                let _ = deadline;
-                return;
+    // A wake-word transcript is exempt: "Yes?" plays right as the wake
+    // utterance is still being transcribed, and discarding it would eat
+    // the wake itself.
+    if wake_split(&text).is_none() {
+        if let Phase::Listening { deadline } = &*phase {
+            if let Some(end) = tts::last_playback_end() {
+                if end.elapsed() < Duration::from_millis(1000) {
+                    eprintln!("[wake] ignored self-speech utterance");
+                    cmdlog::discarded(&text, "jarvis self-speech", source, dur);
+                    // The window stays open; don't extend it past its deadline.
+                    let _ = deadline;
+                    return;
+                }
             }
         }
     }
@@ -930,7 +943,7 @@ fn handle_utterance(
                         *acked = true;
                     }
                     *phase = Phase::Listening {
-                        deadline: Instant::now() + Duration::from_secs(10),
+                        deadline: Instant::now() + Duration::from_secs(15),
                     };
                 } else {
                     let _ = cmd_tx.send(Command {
@@ -955,7 +968,7 @@ fn handle_utterance(
                         *acked = true;
                     }
                     *phase = Phase::Listening {
-                        deadline: Instant::now() + Duration::from_secs(10),
+                        deadline: Instant::now() + Duration::from_secs(15),
                     };
                     return;
                 }

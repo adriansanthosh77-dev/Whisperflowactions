@@ -123,7 +123,8 @@
         </div>
     </div>
     <script>
-        const { ipcRenderer } = require('electron');
+        let ipcRenderer = null;
+        try { ({ ipcRenderer } = require('electron')); } catch (e) { /* plain-browser mode */ }
         const container = document.getElementById('hud-container');
         const title = document.getElementById('title');
         const subtitle = document.getElementById('subtitle');
@@ -215,10 +216,13 @@
         }
 
         let ws;
+        let portIdx = 0;
+        const PORTS = window.WS_PORT ? [window.WS_PORT] : [9223, 9224, 9225, 9226, 9227];
         function connect() {
             if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-            ws = new WebSocket('ws://127.0.0.1:' + (window.WS_PORT || 9223));
-            ws.onclose = () => setTimeout(connect, 3000);
+            ws = new WebSocket('ws://127.0.0.1:' + PORTS[portIdx % PORTS.length]);
+            ws.onopen = () => { portIdx = PORTS.indexOf(parseInt(ws.url.split(':').pop())); };
+            ws.onclose = () => { portIdx++; setTimeout(connect, 800); };
             ws.onmessage = (event) => {
                 const d = JSON.parse(event.data);
                 if (d.type === 'state') updateState(d.state, d.message, d.fullscreen);

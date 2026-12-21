@@ -12,7 +12,8 @@ pub const STRONG_WAKE: &[&str] = &["jarvis", "javis", "jarviz", "jervis", "javes
 
 /// ASR mishearings of the wake word: only count as a wake when the KWS
 /// spotter recently fired (see wake.rs), or in ASR-only mode.
-pub const AMBIGUOUS_WAKE: &[&str] = &["service", "travis", "hijab", "jarvid", "charis"];
+pub const AMBIGUOUS_WAKE: &[&str] =
+    &["service", "travis", "hijab", "jarvid", "charis", "caviz"];
 
 const GREETINGS: &[&str] = &["hey", "okay", "ok", "hi", "hello", "yo"];
 
