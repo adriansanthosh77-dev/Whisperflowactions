@@ -615,6 +615,8 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                     if Instant::now() > deadline {
                         eprintln!("[wake] command timeout — re-arming");
                         phase = Phase::Idle;
+                        acked = false;
+                        hud::state("idle", "");
                     }
                 }
                 drain_transcripts(
@@ -671,6 +673,7 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                             phase = Phase::Listening {
                                 deadline: Instant::now() + Duration::from_secs(15),
                             };
+                            hud::state("listening", "");
                         }
                         Phase::Listening { .. } => {
                             // Repeated wake inside the window — extend it.
@@ -694,6 +697,11 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                 rec.decode(stream);
                 if let Some(res) = rec.get_result(stream) {
                     let ptext = res.text.trim().to_string();
+                    // Live caption on the HUD while the command window is
+                    // armed — mishears must be visible as they happen.
+                    if !ptext.is_empty() && matches!(phase, Phase::Listening { .. }) {
+                        hud::caption(&ptext, false);
+                    }
                     // Early wake: a "jarvis"-family match in the partial arms
                     // the window immediately (the command, if any, still
                     // waits for the endpoint event).
@@ -711,6 +719,7 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                         phase = Phase::Listening {
                             deadline: Instant::now() + Duration::from_secs(15),
                         };
+                        hud::state("listening", "");
                     }
                 }
                 if rec.is_endpoint(stream) {
@@ -803,6 +812,7 @@ pub fn run(hud_port: Option<u16>) -> Result<(), String> {
                 // Next wake must speak "Yes?" again — acked only tracks
                 // whether the current armed window already greeted.
                 acked = false;
+                hud::state("idle", "");
             }
         }
     }
@@ -945,6 +955,7 @@ fn handle_utterance(
                     *phase = Phase::Listening {
                         deadline: Instant::now() + Duration::from_secs(15),
                     };
+                    hud::state("listening", "");
                 } else {
                     let _ = cmd_tx.send(Command {
                         text: cmd,
@@ -956,6 +967,7 @@ fn handle_utterance(
                     // Inline "hey jarvis open youtube" — keep a short
                     // follow-up window for "close it" style replies.
                     *phase = followup_or_idle();
+                    hud::state("listening", "");
                 }
             }
         }
@@ -970,6 +982,7 @@ fn handle_utterance(
                     *phase = Phase::Listening {
                         deadline: Instant::now() + Duration::from_secs(15),
                     };
+                    hud::state("listening", "");
                     return;
                 }
                 let _ = cmd_tx.send(Command {

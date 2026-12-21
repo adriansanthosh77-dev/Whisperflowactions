@@ -31,6 +31,10 @@ pub fn last_playback_end() -> Option<std::time::Instant> {
     *LAST_PLAY_END.lock().unwrap()
 }
 
+/// Clips queued on the player thread but not yet finished. Lets CLI
+/// callers wait for actual drain instead of guessing at durations.
+static PLAY_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
     if PLAYER_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -66,6 +70,7 @@ fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
                     }
                     Err(e) => eprintln!("[tts] decode failed: {e}"),
                 }
+                PLAY_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
             drop(sink);
             drop(stream);
@@ -80,6 +85,7 @@ fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
 pub(crate) fn play_wav(bytes: &[u8]) -> Result<(), String> {
     if let Some(tx) = audio_player() {
         if tx.send(bytes.to_vec()).is_ok() {
+            PLAY_QUEUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
     }
@@ -316,6 +322,7 @@ pub fn chime(ok: bool) {
 /// Speak via a spawned thread so callers don't block (mirrors Python's
 /// daemon-thread TTS).
 pub fn speak_async(text: &str) {
+    eprintln!("[tts] speak: {text}");
     let t = text.to_string();
     std::thread::spawn(move || {
         speak(&t);
@@ -324,6 +331,19 @@ pub fn speak_async(text: &str) {
 
 pub fn speak_system(text: &str) {
     speak_powershell(text);
+}
+
+/// Block until queued playback drains. The rodio player is a background
+/// thread, so short-lived CLI invocations (`jarvis say`, `jarvis tts`)
+/// must wait here or the process exits before any audio is heard.
+pub fn wait_playback(timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while PLAY_QUEUED.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if std::time::Instant::now() > deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Status probe for doctor/status commands.

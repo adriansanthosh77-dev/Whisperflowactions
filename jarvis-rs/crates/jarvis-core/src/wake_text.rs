@@ -15,7 +15,7 @@ pub const STRONG_WAKE: &[&str] = &["jarvis", "javis", "jarviz", "jervis", "javes
 pub const AMBIGUOUS_WAKE: &[&str] =
     &["service", "travis", "hijab", "jarvid", "charis", "caviz"];
 
-const GREETINGS: &[&str] = &["hey", "okay", "ok", "hi", "hello", "yo"];
+const GREETINGS: &[&str] = &["hey", "okay", "ok", "hi", "hello", "yo", "a"];
 
 /// Split a transcript on a wake phrase that appears at its prefix.
 ///

@@ -32,6 +32,7 @@ fn main() {
             std::process::exit(2);
         }
         let ok = jarvis_core::tts::speak(&text);
+        jarvis_core::tts::wait_playback(std::time::Duration::from_secs(60));
         std::process::exit(if ok { 0 } else { 1 });
     }
 
@@ -66,6 +67,7 @@ fn main() {
                         }
                     }
                 }
+                jarvis_core::tts::wait_playback(std::time::Duration::from_secs(60));
             }
             other => {
                 eprintln!("unknown tts backend '{other}'");

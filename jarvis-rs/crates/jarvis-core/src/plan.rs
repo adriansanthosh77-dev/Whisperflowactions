@@ -137,6 +137,8 @@ fn app_target(app: &str) -> String {
         ("calculator", "calc.exe"),
         ("calc", "calc.exe"),
         ("notepad", "notepad.exe"),
+        ("note pad", "notepad.exe"),
+        ("note-pad", "notepad.exe"),
         ("command prompt", "cmd.exe"),
         ("cmd prompt", "cmd.exe"),
         ("paint", "mspaint.exe"),
