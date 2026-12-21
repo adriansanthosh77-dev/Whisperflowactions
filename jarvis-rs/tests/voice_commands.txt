@@ -656,7 +656,10 @@ open spotify and play some jazz	web_task
 copy this and paste it into notepad	copy|paste
 screenshot this and save it to desktop	screenshot
 take a screenshot and describe it	screenshot
-open the calculator and multiply 12 by 8	launch_app
+open the calculator and multiply 12 by 8	launch_app|web_task
+multiply 12 by 8	web_task
+what is 12 times 8	web_task
+calculate 5 plus 3	web_task
 write a to-do list in notepad	*
 
 # ── clipboard / misc extended ──

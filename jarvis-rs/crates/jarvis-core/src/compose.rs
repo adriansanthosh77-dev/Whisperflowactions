@@ -214,6 +214,12 @@ fn looks_like_action(s: &str) -> bool {
         "paste ",
         "cut ",
         "screenshot ",
+        "multiply ",
+        "divide ",
+        "add ",
+        "subtract ",
+        "calculate ",
+        "compute ",
     ];
     PREFIXES.iter().any(|p| t.starts_with(p))
 }

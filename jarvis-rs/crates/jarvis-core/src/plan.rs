@@ -2283,6 +2283,45 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         }
     }
 
+    // ── arithmetic → web search ──
+    // "multiply 12 by 8", "what is 12 times 8", "calculate 5 plus 3".
+    // Normalized to a "what is ..." Google query — the answer card shows the
+    // result. Anchored patterns only, so dictated text is unaffected.
+    {
+        let infix = re(
+            r"(?i)^(?:(?:what\s+is|what's|whats|calculate|compute|solve|how\s+much\s+is)\s+)?(\d+(?:\.\d+)?)\s*(\*\*?|times|multiplied\s+by|\+|plus|minus|added\s+to|divided\s+by|/|over)\s*(\d+(?:\.\d+)?)$",
+        );
+        if let Some(c) = caps(&infix, &t) {
+            if c.len() >= 4 {
+                let op_l = c[2].to_lowercase();
+                let word = match op_l.as_str() {
+                    "*" | "**" | "times" | "multiplied by" => "times",
+                    "+" | "plus" | "added to" => "plus",
+                    "-" | "minus" => "minus",
+                    "/" | "divided by" | "over" => "divided by",
+                    other => other,
+                };
+                let q = format!("what is {} {} {}", c[1], word, c[3]);
+                return vec![web_task(raw, format!("search for {q}"), OpData::new())];
+            }
+        }
+        let prefix = re(
+            r"(?i)^(multiply|divide|add|subtract)\s+(\d+(?:\.\d+)?)\s+(?:by|and|from)\s+(\d+(?:\.\d+)?)$",
+        );
+        if let Some(c) = caps(&prefix, &t) {
+            if c.len() >= 4 {
+                let q = match c[1].to_lowercase().as_str() {
+                    "multiply" => format!("what is {} times {}", c[2], c[3]),
+                    "divide" => format!("what is {} divided by {}", c[2], c[3]),
+                    "add" => format!("what is {} plus {}", c[2], c[3]),
+                    "subtract" => format!("what is {} minus {}", c[3], c[2]),
+                    _ => unreachable!(),
+                };
+                return vec![web_task(raw, format!("search for {q}"), OpData::new())];
+            }
+        }
+    }
+
     // plain web search ("search for X" / "search X")
     if let Some(c) = caps(&re(r"(?i)^search\s+(?:for\s+)?(.+)$"), &t) {
         if c.len() >= 2 {
