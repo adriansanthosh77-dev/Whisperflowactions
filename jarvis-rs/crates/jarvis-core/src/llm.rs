@@ -358,8 +358,8 @@ fn groq_content(system: &str, user: &str) -> Option<String> {
         Ok(k) if !k.trim().is_empty() => k,
         _ => return None,
     };
-    let mut models: Vec<String> = vec![env::var("GROQ_LLM_MODEL")
-        .unwrap_or_else(|_| "openai/gpt-oss-120b".into())];
+    let mut models: Vec<String> =
+        vec![env::var("GROQ_LLM_MODEL").unwrap_or_else(|_| "openai/gpt-oss-120b".into())];
     for fb in ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"] {
         if !models.iter().any(|m| m == fb) {
             models.push(fb.to_string());
@@ -425,8 +425,12 @@ fn ask_groq(user: &str, raw: &str) -> Vec<Op> {
 fn ask_llm(user: &str, raw: &str) -> Vec<Op> {
     // Cloud planner first when GROQ_API_KEY is set (JARVIS_LLM_CLOUD=0
     // forces local Ollama); Ollama remains the offline fallback.
-    if env::var("JARVIS_LLM_CLOUD").map(|v| v != "0").unwrap_or(true)
-        && env::var("GROQ_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false)
+    if env::var("JARVIS_LLM_CLOUD")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+        && env::var("GROQ_API_KEY")
+            .map(|k| !k.trim().is_empty())
+            .unwrap_or(false)
     {
         let ops = ask_groq(user, raw);
         if !ops.is_empty() {
@@ -504,7 +508,7 @@ pub enum AgentReply {
     Failed,
 }
 
-const AGENT_PROMPT: &str = r#"You are the planning core of JARVIS, a Windows voice assistant that can control the whole PC: windows, keyboard/mouse, media, files, browser (via opencli DOM ops and web_task), desktop apps (via agent-desktop), and web research (via agent-reach). A high-level goal was given; you see the steps already taken and their results. Decide the NEXT actions.
+const AGENT_PROMPT: &str = r#"You are the planning core of JARVIS, a Windows voice assistant that can control the whole PC: windows, keyboard/mouse, media, files, browser (via CDP DOM ops and web_task), desktop apps (via agent-desktop), and web research (via agent-reach). A high-level goal was given; you see the steps already taken and their results. Decide the NEXT actions.
 
 Reply with ONLY one JSON object inside a ```json block — no prose:
 - To act: {"ops":[<step>, ...]} — 1 to 3 steps, each in planner format: {"intent":"pc_action","app":"pc","target":"","data":{"operation":"<op>", ...fields}} or {"intent":"open_app","app":"<name or url>","data":{}} or {"intent":"browser_action","app":"browser","data":{"action":"search","query":"...","site":"..."}}.
@@ -525,15 +529,17 @@ pub fn agent_next(goal: &str, history: &str) -> AgentReply {
     } else {
         format!("CURRENT SCREEN CONTEXT: {ctx}\n")
     };
-    let user = format!(
-        "GOAL: {goal}\n{ctx_line}\nSTEPS SO FAR:\n{hist}\n\nDecide the next actions."
-    );
+    let user =
+        format!("GOAL: {goal}\n{ctx_line}\nSTEPS SO FAR:\n{hist}\n\nDecide the next actions.");
     let system = format!("{AGENT_PROMPT}{VALID_OPS_SUMMARY}");
-    let content = match env::var("JARVIS_LLM_CLOUD").map(|v| v != "0").unwrap_or(true)
-        && env::var("GROQ_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false)
+    let content = match env::var("JARVIS_LLM_CLOUD")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+        && env::var("GROQ_API_KEY")
+            .map(|k| !k.trim().is_empty())
+            .unwrap_or(false)
     {
-        true => groq_content(&system, &user)
-            .or_else(|| ollama_content(&system, &user, true)),
+        true => groq_content(&system, &user).or_else(|| ollama_content(&system, &user, true)),
         false => ollama_content(&system, &user, true),
     };
     let Some(content) = content else {
@@ -575,7 +581,10 @@ pub fn agent_next(goal: &str, history: &str) -> AgentReply {
             }
         }
     }
-    eprintln!("[agent] unparseable reply: {}", &content[..content.len().min(160)]);
+    eprintln!(
+        "[agent] unparseable reply: {}",
+        &content[..content.len().min(160)]
+    );
     AgentReply::Failed
 }
 

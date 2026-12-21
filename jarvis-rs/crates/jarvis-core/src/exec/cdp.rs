@@ -8,9 +8,10 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
-use tungstenite::{connect, Message, WebSocket};
+use tungstenite::client::{client, IntoClientRequest};
+use tungstenite::{Message, WebSocket};
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -115,12 +116,13 @@ fn entry_text(e: &Value) -> String {
 }
 
 pub struct Cdp {
-    ws: WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    ws: WebSocket<TcpStream>,
     next_id: u64,
     pub target_id: String,
     pub url: String,
     pub title: String,
     pub port: u16,
+    installed: bool,
 }
 
 impl Cdp {
@@ -176,6 +178,15 @@ impl Cdp {
     }
 
     pub fn connect(port: u16, hint: Option<&str>) -> Result<(Cdp, Target), String> {
+        Self::connect_inner(port, hint, true)
+    }
+
+    pub fn connect_no_install(port: u16, hint: Option<&str>) -> Result<Cdp, String> {
+        let (cdp, _) = Self::connect_inner(port, hint, false)?;
+        Ok(cdp)
+    }
+
+    fn connect_inner(port: u16, hint: Option<&str>, install: bool) -> Result<(Cdp, Target), String> {
         let targets = Self::targets(port)?;
         let pages: Vec<Target> = targets
             .into_iter()
@@ -196,21 +207,105 @@ impl Cdp {
                         .ok_or_else(|| format!("no target matches {h}"))?
                 }
             }
-            _ => pages
-                .first()
-                .cloned()
-                .ok_or_else(|| "browser has no page tab".to_string())?,
+            _ => match pages.first().cloned() {
+                Some(t) => t,
+                // Headless instances start with zero targets — open a page
+                // rather than failing every web op until `browser open`.
+                None => Self::new_page(port)?,
+            },
         };
-        let cdp = Self::attach(&target, port)?;
+        let cdp = if install {
+            Self::attach(&target, port)?
+        } else {
+            Self::attach_no_install(&target, port)?
+        };
         Ok((cdp, target))
     }
 
+    /// Create a page target on a running browser. Modern Chrome requires
+    /// PUT for /json/new; GET was removed.
+    fn new_page(port: u16) -> Result<Target, String> {
+        let url = format!("http://127.0.0.1:{port}/json/new?about:blank");
+        let body = ureq::put(&url)
+            .timeout(Duration::from_secs(5))
+            .call()
+            .map_err(|e| format!("CDP /json/new failed: {e}"))?
+            .into_string()
+            .map_err(|e| format!("read CDP /json/new: {e}"))?;
+        let v: Value =
+            serde_json::from_str(&body).map_err(|e| format!("invalid CDP /json/new JSON: {e}"))?;
+        Ok(Target {
+            id: v
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            url: v
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: v
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            kind: v
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("page")
+                .to_string(),
+            web_socket_debugger_url: v
+                .get("webSocketDebuggerUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
     pub fn attach(target: &Target, port: u16) -> Result<Self, String> {
+        Self::attach_inner(target, port, true)
+    }
+
+    fn attach_no_install(target: &Target, port: u16) -> Result<Self, String> {
+        Self::attach_inner(target, port, false)
+    }
+
+    fn attach_inner(target: &Target, port: u16, install: bool) -> Result<Self, String> {
         if target.web_socket_debugger_url.is_empty() {
             return Err(format!("target {} has no websocket URL", target.id));
         }
-        let (ws, _) = connect(&target.web_socket_debugger_url)
-            .map_err(|e| format!("CDP websocket for {}: {e}", target.id))?;
+        let url = target.web_socket_debugger_url.clone();
+        // Manual TCP + handshake: tungstenite::connect() has no timeout and
+        // leaves the socket blocking forever, so a wedged renderer could
+        // freeze the whole executor (Web::new attaches eagerly per command).
+        let rest = url
+            .strip_prefix("ws://")
+            .ok_or_else(|| format!("unsupported CDP ws scheme in {url}"))?;
+        let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
+        let addr_str = if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        };
+        let addr = addr_str
+            .to_socket_addrs()
+            .map_err(|e| format!("bad CDP ws address {addr_str}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {addr_str}"))?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .map_err(|e| format!("CDP websocket connect {}: {e}", target.id))?;
+        // Read timeout is the poll granularity for request()'s deadline
+        // loop — keep it well under CMD_TIMEOUT so a wedged page fails in
+        // ~seconds, not tens of seconds.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+        let request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("bad CDP ws request: {e}"))?;
+        let (ws, _) =
+            client(request, stream).map_err(|e| format!("CDP websocket for {}: {e}", target.id))?;
         let mut cdp = Cdp {
             ws,
             next_id: 0,
@@ -218,13 +313,23 @@ impl Cdp {
             url: target.url.clone(),
             title: target.title.clone(),
             port,
+            installed: false,
         };
-        cdp.install()?;
+        if install {
+            cdp.install()?;
+        }
         Ok(cdp)
     }
 
     fn install(&mut self) -> Result<(), String> {
         self.eval(include_str!("collector.js")).map(|_| ())
+    }
+
+    /// Register a script to run in every new document on this target.
+    /// The launcher uses this so the page opened by `browser open` already
+    /// has the collector before its own scripts run.
+    pub fn add_new_document_script(&mut self, source: &str) -> Result<Value, String> {
+        self.request("Page.addScriptToEvaluateOnNewDocument", json!({"source": source}))
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -264,6 +369,27 @@ impl Cdp {
     }
 
     pub fn eval(&mut self, expression: &str) -> Result<Value, String> {
+        if std::env::var_os("JARVIS_WEB_LEGACY").is_some() {
+            // --op single-op path: original install-once + same-socket eval.
+            let r = self.eval_raw(expression)?;
+            self.installed = true;
+            return Ok(r);
+        }
+        if self.installed {
+            // A second Runtime.evaluate on the same WebSocket wedges the
+            // connection (the first eval succeeds, the next hangs). Re-attach
+            // without reinstalling — the collector is already on the page — so
+            // this eval is the first one on a fresh socket.
+            let fresh = Cdp::connect_no_install(self.port, Some(self.target_id.as_str()))?;
+            *self = fresh;
+            self.installed = false;
+        }
+        let r = self.eval_raw(expression)?;
+        self.installed = true;
+        Ok(r)
+    }
+
+    fn eval_raw(&mut self, expression: &str) -> Result<Value, String> {
         let r = self.request(
             "Runtime.evaluate",
             json!({
@@ -836,10 +962,7 @@ impl Cdp {
             }
             "check" | "uncheck" => self.check_index(i, verb == "check"),
             "hover" => self.hover_index(i),
-            "upload" => Err(
-                "upload is not implemented by the CDP backend; use JARVIS_WEB_BACKEND=opencli"
-                    .to_string(),
-            ),
+            "upload" => Err("upload is not implemented by the CDP backend".to_string()),
             other => Err(format!("unknown browser action {other}")),
         };
         match result {
@@ -877,10 +1000,7 @@ impl Cdp {
                 self.fill_expr(&expr, &payload)
             }
             "check" | "uncheck" => self.check_expr(&expr, verb == "check"),
-            "upload" => Err(
-                "upload is not implemented by the CDP backend; use JARVIS_WEB_BACKEND=opencli"
-                    .to_string(),
-            ),
+            "upload" => Err("upload is not implemented by the CDP backend".to_string()),
             other => Err(format!("unknown browser action {other}")),
         };
         match result {

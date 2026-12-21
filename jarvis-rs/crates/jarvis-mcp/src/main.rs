@@ -120,7 +120,7 @@ impl JarvisMcp {
     }
 
     #[tool(
-        description = "Check JARVIS CLI backend availability (agent-desktop, opencli, agent-reach, hex)."
+        description = "Check JARVIS CLI backend availability (agent-desktop, agent-reach, hex)."
     )]
     async fn jarvis_status(&self) -> Result<CallToolResult, McpError> {
         let exec = self.executor.lock().unwrap();

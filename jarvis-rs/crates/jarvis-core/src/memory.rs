@@ -70,7 +70,11 @@ pub fn remember(text: &str) -> String {
     }
     let line = format!("{} — {}\n", now_epoch(), text);
     use std::io::Write;
-    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(mut f) => {
             let _ = f.write_all(line.as_bytes());
             format!("Got it — I'll remember that {text}.")
@@ -112,7 +116,10 @@ pub fn search(query: &str, scope: &str) -> Vec<String> {
         let score = if q_tokens.is_empty() {
             1
         } else {
-            q_tokens.iter().filter(|t| lower.contains(t.as_str())).count()
+            q_tokens
+                .iter()
+                .filter(|t| lower.contains(t.as_str()))
+                .count()
         };
         if score > 0 {
             scored.push((score, body.trim().to_string()));
@@ -137,7 +144,10 @@ pub fn add_reminder(text: &str, delay_seconds: f64) -> String {
     write_reminders(&list);
     let mins = (delay_seconds / 60.0).round() as u64;
     if delay_seconds < 120.0 {
-        format!("Okay — I'll remind you to {text} in {} seconds.", delay_seconds as u64)
+        format!(
+            "Okay — I'll remind you to {text} in {} seconds.",
+            delay_seconds as u64
+        )
     } else {
         format!("Okay — I'll remind you to {text} in {mins} minutes.")
     }

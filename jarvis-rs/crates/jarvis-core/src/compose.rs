@@ -71,10 +71,8 @@ pub fn plan_composed(text: &str) -> Option<Vec<Op>> {
                                 .to_string();
                             let gl = goal.to_lowercase();
                             if gl.starts_with("search for ") && !gl.contains(" on ") {
-                                t.data.insert(
-                                    "goal".into(),
-                                    format!("{goal} on {site}").into(),
-                                );
+                                t.data
+                                    .insert("goal".into(), format!("{goal} on {site}").into());
                             }
                         }
                     }
@@ -248,7 +246,7 @@ fn web_task_search_site(op: &Op) -> Option<String> {
 }
 
 /// Map a launch_app op to the search site it opens, when it is one of the
-/// sites `exec::web::OpenCli::search_url` knows how to search.
+/// sites `web::search_url` knows how to search.
 fn search_site_for_launch(op: &Op) -> Option<&'static str> {
     if op.operation() != "launch_app" {
         return None;

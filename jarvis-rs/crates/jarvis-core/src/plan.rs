@@ -462,7 +462,7 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             .any(|w| field.contains(w));
             let mut d = OpData::new();
             if web_field {
-                // "type hello in the search box" → in-page field via opencli
+                // "type hello in the search box" → in-page field via CDP
                 d.insert("operation".into(), "web_type".into());
                 d.insert("target".into(), clean_web_target(&c[2]).into());
                 d.insert(
@@ -741,12 +741,12 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             r"(?i)^(?:list|show|what are|display|see)\s+(?:me\s+)?(?:(?:the|my|open|all|current)\s+)*tabs$",
             21usize,
         ),
-        // "new tab with X" / "open new tab to X" → opencli new+url
+        // "new tab with X" / "open new tab to X" → CDP new+url
         (
             r"(?i)^(?:new\s+tab\s+(?:with|to|for|opening)|open\s+(?:a\s+|new\s+)?new\s+tab\s+(?:with|to|for|opening))\s*(.+)$",
             22usize,
         ),
-        // "switch/go to tab <id>" non-numeric → opencli select
+        // "switch/go to tab <id>" non-numeric → CDP select
         (
             r"(?i)^(?:switch|go)\s+to\s+tab\s+([a-z0-9][a-z0-9\-]*)$",
             23usize,
@@ -1785,6 +1785,13 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         ("browser forward", "browser_forward"),
         ("back a page", "browser_back"),
         ("forward a page", "browser_forward"),
+        // summarize / bookmark phrasing
+        ("summarize the page", "web_extract"),
+        ("summarize page", "web_extract"),
+        ("summarize this page", "web_extract"),
+        ("bookmark this page", "show_bookmarks"),
+        ("bookmark the page", "show_bookmarks"),
+        ("bookmark page", "show_bookmarks"),
         // devtools console / incognito phrasing
         ("open console", "open_console"),
         ("show console", "open_console"),

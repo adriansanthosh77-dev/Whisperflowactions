@@ -50,8 +50,7 @@ fn open_then_search_composes() {
 
 #[test]
 fn open_site_then_search_collapses_to_site_search() {
-    let ops =
-        compose::plan_composed("open youtube and search for lofi beats").expect("composed");
+    let ops = compose::plan_composed("open youtube and search for lofi beats").expect("composed");
     assert_eq!(ops_names(&ops), "web_task");
     assert_eq!(
         ops[0].get_str("goal").unwrap(),

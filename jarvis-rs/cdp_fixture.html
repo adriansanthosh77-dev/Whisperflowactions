@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head><title>CDP Fixture</title></head>
+<body>
+<h1>CDP Fixture</h1>
+<label for="name">Name</label>
+<input id="name" name="name" />
+<label for="email">Email</label>
+<input id="email" name="email" />
+<select id="country" name="country">
+  <option value="">Choose</option>
+  <option value="CA">Canada</option>
+  <option value="US">USA</option>
+</select>
+<label><input type="checkbox" id="remember" name="remember" /> Remember</label>
+<button id="submit">Submit</button>
+<div id="out"></div>
+<a id="link" href="cdp_second.html">Second</a>
+<script>
+document.getElementById('submit').addEventListener('click', () => {
+  document.getElementById('out').textContent =
+    'hello ' + document.getElementById('name').value +
+    ' / ' + document.getElementById('email').value +
+    ' / ' + document.getElementById('country').value +
+    ' / ' + (document.getElementById('remember').checked ? 'yes' : 'no');
+});
+</script>
+</body>
+</html>

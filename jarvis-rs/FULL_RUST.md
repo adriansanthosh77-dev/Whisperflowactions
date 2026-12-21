@@ -24,9 +24,8 @@ Named exemptions / current external pieces:
   engine (llama.cpp/candle).
 - sherpa-onnx (C++ runtime behind Rust bindings) — dependency unless replaced with
   a Rust-native/ONNX engine.
-- opencli (Node/TypeScript browser CLI) — replaced by the Rust CDP client for
-  the default path. An explicit `JARVIS_WEB_BACKEND=opencli` override remains
-  only for rollback; it must be deleted for the strict zero-non-Rust build.
+- opencli (Node/TypeScript browser CLI) — removed. The Rust CDP client is the
+  only browser backend; there is no Node path in the strict build.
 - agent-reach — external CLI/provider; replace or exempt explicitly.
 - Desktop engine: agent-desktop 1.4.1 is a Rust workspace (crates/core,
   crates/windows, etc.); its npm/Node shim is bypassed and the native Rust engine
@@ -57,16 +56,20 @@ Resolved dependencies (`jarvis.exe doctor`):
 - legacy Python launcher: present (not used by `jarvis.exe wake`)
 - legacy Electron HUD: present; Rust HUD: present
 - still external: agent-reach (CLI), Ollama (Go),
-  sherpa-onnx (C++ runtime binding); opencli only behind the explicit
-  dev/rollback override, not the default
+  sherpa-onnx (C++ runtime binding)
 
 ## 3. Parity baseline (before replacing more)
 
-- Composition tests: 13/13 pass.
-- Corpus plan-only, no-LLM: 704 rows, 701 pass, 3 fail. The 3 are
-  `tell me a story`, `make up a story`, `tell me something interesting`
-  (`chat_reflex` vs `chat`); the LLM tier is 704/704 from the prior run
-  (planner unchanged by the desktop/live changes).
+- Composition/planner tests: 15 passed + 1 ignored (GUI worker); plan_web 8
+  passed; 0 failed.
+- Corpus plan-only, no-LLM: 704 rows, 704 pass, 0 fail with the current CDP
+  build (run as one `--plan-file` process, the live-loop shape). Fast rules cover
+  "summarize the page" -> web_extract and "bookmark this page" -> show_bookmarks;
+  same-site launch+search collapses to a single web_task in compose.rs (the two
+  corpus rows were updated to that behavior).
+- LLM tier not rerun after the latest planner/browser changes; no-LLM is the
+  green gate. Build/tests green: 15/15, 8/8, 1/1 + 1 ignored; only the LNK4098
+  linker warning.
 - Worker follow-up test: `open notepad` -> `type hello from worker` ->
   Notepad value "hello from worker"; passes.
 - Composed CLI on the new build: `open notepad and type rust compose` ->
@@ -95,9 +98,20 @@ last as a fallback) with remote debugging on a dedicated profile, waits for
 `/json/list`, attaches, and opens the URL; tabs, elements, fill/check/click,
 extract/eval, back/forward, reload, and screenshot are verified. The no-browser
 auto path fails closed with
-the `jarvis browser open` hint instead of falling back to Node. The explicit
-opencli override is retained only for rollback and must be deleted for the
-strict build.
+the `jarvis browser open` hint instead of falling back to Node. The opencli
+override/code has been removed; the strict build has no Node browser path.
+
+Browser implementation notes: the launcher installs the collector on the final
+page (post-navigation eval) and registers it for new documents. The executor
+attaches without installing and reconnects a fresh no-install CDP connection
+before each eval, because a second `Runtime.evaluate` on one WebSocket wedges
+the connection (the first eval succeeds, the next hangs). The corpus
+(`--plan-file`, one persistent process) passes 704/704 including web rows.
+Known limitation: a single `jarvis --op` process after `browser open` still
+wedges on its web eval (the second OS process leaves the browser/renderer in a
+state that hangs the next process); use the live loop/`--plan-file` persistent
+path, or fix the per-process browser reset. This is why the doc records the
+verified gate as the corpus/live one-process path, not the separate `--op` flow.
 
 Phase 3: LLM — replace Ollama (Go) with an in-process Rust engine
 (llama.cpp/candle) or keep a model server behind a Rust client. Validate the
@@ -122,6 +136,7 @@ audit say so.
 
 ## 5. Next
 
-Phase 2 next: delete the opencli override/code so the strict build has no
-Node browser path; then a live mic retest with `jarvis.exe live` (open Notepad
--> type -> close -> type should fail closed), then the LLM/runtime boundaries.
+Phase 2 next: fix the single-process `jarvis --op` web wedge (persistent
+browser/helper or per-command browser reset), then a live mic retest with
+`jarvis.exe live` (open Notepad -> type -> close -> type should fail closed),
+then the LLM/runtime boundaries.

@@ -113,7 +113,10 @@ fn parse_server(text: &str) -> Vec<Ev> {
                     Some(d) => d,
                     None => continue,
                 };
-                let mime = inline.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+                let mime = inline
+                    .get("mimeType")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("");
                 if mime.starts_with("audio/") {
                     if let Some(data) = inline.get("data").and_then(|d| d.as_str()) {
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
@@ -131,8 +134,16 @@ fn parse_server(text: &str) -> Vec<Ev> {
     {
         let mut tools = Vec::new();
         for c in calls {
-            let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let id = c
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = c
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             let args = c.get("args").cloned().unwrap_or(json!({}));
             if !name.is_empty() {
                 tools.push((id, name, args));
@@ -396,7 +407,9 @@ fn system_instruction() -> String {
 
 /// Capture the primary monitor, downscale to <=1024px wide, JPEG-encode.
 fn screen_jpeg(monitor: &xcap::Monitor) -> Result<Vec<u8>, String> {
-    let img = monitor.capture_image().map_err(|e| format!("capture: {e}"))?;
+    let img = monitor
+        .capture_image()
+        .map_err(|e| format!("capture: {e}"))?;
     let (w, h) = (img.width(), img.height());
     let max_w = 1024u32;
     let rgba = if w > max_w {
@@ -410,8 +423,7 @@ fn screen_jpeg(monitor: &xcap::Monitor) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     dynimg
         .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-            &mut buf,
-            70,
+            &mut buf, 70,
         ))
         .map_err(|e| format!("jpeg: {e}"))?;
     Ok(buf)
@@ -419,7 +431,11 @@ fn screen_jpeg(monitor: &xcap::Monitor) -> Result<Vec<u8>, String> {
 
 /// Write a message, tolerating short socket back-pressure. Returns false on
 /// fatal errors; WouldBlock messages are queued in `pending` for retry.
-fn try_send(ws: &mut Ws, pending: &mut VecDeque<tungstenite::Message>, msg: tungstenite::Message) -> bool {
+fn try_send(
+    ws: &mut Ws,
+    pending: &mut VecDeque<tungstenite::Message>,
+    msg: tungstenite::Message,
+) -> bool {
     // Finish any partially-written frame first.
     if !pending.is_empty() {
         loop {
@@ -506,8 +522,7 @@ pub fn run() -> Result<(), String> {
         .or_else(|_| std::env::var("GOOGLE_API_KEY"))
         .or_else(|_| std::env::var("GEMINI_LIVE_KEY"))
         .map_err(|_| {
-            "no GEMINI_API_KEY — get a free key at https://aistudio.google.com/apikey"
-                .to_string()
+            "no GEMINI_API_KEY — get a free key at https://aistudio.google.com/apikey".to_string()
         })?;
     let model = std::env::var("JARVIS_LIVE_MODEL")
         .or_else(|_| std::env::var("GEMINI_LIVE_MODEL"))
@@ -522,15 +537,18 @@ pub fn run() -> Result<(), String> {
     let url = format!("{WS_URL}?key={key}");
     eprintln!("[gemini] connecting (model={model}, voice={voice}) ...");
 
-    let (mut ws, _resp) = tungstenite::connect(&url)
-        .map_err(|e| format!("websocket connect: {e}"))?;
+    let (mut ws, _resp) =
+        tungstenite::connect(&url).map_err(|e| format!("websocket connect: {e}"))?;
     // Tighten read timeout for the poll loop.
     match ws.get_mut() {
         tungstenite::stream::MaybeTlsStream::Plain(s) => {
-            s.set_read_timeout(Some(Duration::from_millis(READ_POLL_MS))).ok();
+            s.set_read_timeout(Some(Duration::from_millis(READ_POLL_MS)))
+                .ok();
         }
         tungstenite::stream::MaybeTlsStream::Rustls(s) => {
-            s.sock.set_read_timeout(Some(Duration::from_millis(READ_POLL_MS))).ok();
+            s.sock
+                .set_read_timeout(Some(Duration::from_millis(READ_POLL_MS)))
+                .ok();
         }
         _ => {}
     }
@@ -550,7 +568,11 @@ pub fn run() -> Result<(), String> {
             "tools": [{"functionDeclarations": tool_decls()}],
         }
     });
-    if !try_send(&mut ws, &mut VecDeque::new(), tungstenite::Message::Text(setup.to_string().into())) {
+    if !try_send(
+        &mut ws,
+        &mut VecDeque::new(),
+        tungstenite::Message::Text(setup.to_string().into()),
+    ) {
         return Err("failed to send setup".into());
     }
     eprintln!("[gemini] session starting — speak naturally, Ctrl+C to quit");
@@ -607,7 +629,11 @@ pub fn run() -> Result<(), String> {
                                     let result = match tool_to_op(&name, &args) {
                                         Some(op) => {
                                             let (ok, msg) = executor.execute(&op);
-                                            if ok { format!("ok: {msg}") } else { format!("failed: {msg}") }
+                                            if ok {
+                                                format!("ok: {msg}")
+                                            } else {
+                                                format!("failed: {msg}")
+                                            }
                                         }
                                         None => format!("failed: unknown tool '{name}'"),
                                     };

@@ -272,8 +272,8 @@ pub fn transcribe_file(path: &str) -> Result<String, String> {
     let wave = sherpa_onnx::Wave::read(path).ok_or("read wav failed")?;
     let mut samples = wave.samples().to_vec();
     if wave.sample_rate() != SAMPLE_RATE {
-        let rs = LinearResampler::create(wave.sample_rate() as i32, SAMPLE_RATE)
-            .ok_or("resampler")?;
+        let rs =
+            LinearResampler::create(wave.sample_rate() as i32, SAMPLE_RATE).ok_or("resampler")?;
         samples = rs.resample(&samples, true);
     }
     if let Some(t) = crate::cloud_asr::transcribe(&samples) {
@@ -291,8 +291,8 @@ pub fn bench_file(path: &str, iters: usize) -> Result<String, String> {
     let wave = sherpa_onnx::Wave::read(path).ok_or("read wav failed")?;
     let mut samples = wave.samples().to_vec();
     if wave.sample_rate() != SAMPLE_RATE {
-        let rs = LinearResampler::create(wave.sample_rate() as i32, SAMPLE_RATE)
-            .ok_or("resampler")?;
+        let rs =
+            LinearResampler::create(wave.sample_rate() as i32, SAMPLE_RATE).ok_or("resampler")?;
         samples = rs.resample(&samples, true);
     }
     let dur = samples.len() as f32 / SAMPLE_RATE as f32;
@@ -534,7 +534,7 @@ pub fn run() -> Result<(), String> {
 
     let mut phase = Phase::Idle;
     // Commands execute on a dedicated worker so a slow op (agent-desktop,
-    // opencli, web_task agent loop) can never stall the audio loop — wake
+    // CDP, web_task agent loop) can never stall the audio loop — wake
     // words and command audio keep flowing while the previous command runs.
     // Commands queue and execute in order.
     let (cmd_tx, cmd_rx) = mpsc::channel::<String>();

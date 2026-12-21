@@ -268,6 +268,7 @@ fn main() {
         let mut map = v.as_object().cloned().unwrap_or_default();
         map.insert("safety_level".into(), Value::String("confirm".into()));
         let op = Op::pc(map);
+        std::env::set_var("JARVIS_WEB_LEGACY", "1");
         let (ok, msg) = executor.execute(&op);
         println!("{}", if ok { msg } else { format!("ERROR: {msg}") });
         std::process::exit(if ok { 0 } else { 1 });
@@ -300,7 +301,10 @@ fn main() {
         eprintln!("[cli] {} {:.0}ms", op.operation(), op_ms);
         failed |= !ok;
     }
-    eprintln!("[cli] exec={:.0}ms", exec_t0.elapsed().as_secs_f32() * 1000.0);
+    eprintln!(
+        "[cli] exec={:.0}ms",
+        exec_t0.elapsed().as_secs_f32() * 1000.0
+    );
     if !failed && jarvis_core::reflex::is_learnable(tier) {
         jarvis_core::reflex::record(&text, &ops, tier);
     }

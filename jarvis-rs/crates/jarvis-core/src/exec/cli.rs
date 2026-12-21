@@ -1,5 +1,5 @@
 //! Shared subprocess runner + CLI binary resolution for the JARVIS backends
-//! (agent-desktop, opencli, agent-reach, hex). Mirrors the Python executors'
+//! (agent-desktop, agent-reach, hex). Mirrors the Python executors'
 //! `_run` helpers: capture stdout/stderr, UTF-8 lossy, last-line JSON envelope.
 
 use serde_json::Value;
@@ -181,7 +181,7 @@ pub fn run_quiet(cmd: &str, args: &[&str], timeout: Duration) -> RunOutput {
     }
 }
 
-/// Parse the last non-empty stdout line as JSON (agent-desktop/opencli envelope style).
+/// Parse the last non-empty stdout line as JSON (agent-desktop/agent-reach envelope style).
 pub fn last_json(stdout: &str) -> Option<Value> {
     stdout
         .lines()

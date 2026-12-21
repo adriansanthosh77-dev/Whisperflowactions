@@ -293,7 +293,7 @@ impl PcExecutor {
                     .unwrap_or_else(|| op.target.clone()),
             ),
             // Page formatting has no standard hotkey — drive it through the
-            // opencli DOM session (execCommand) when one is attached.
+            // CDP DOM session (execCommand).
             "text_strikethrough"
             | "text_highlight"
             | "insert_bullet_list"
@@ -332,9 +332,8 @@ impl PcExecutor {
                     text
                 } else {
                     let topic = op.get_str("topic").unwrap_or_default();
-                    crate::llm::chat_reply(&topic).unwrap_or_else(|| {
-                        "I'm not sure how to answer that.".to_string()
-                    })
+                    crate::llm::chat_reply(&topic)
+                        .unwrap_or_else(|| "I'm not sure how to answer that.".to_string())
                 };
                 json!({"ok": true, "message": message, "data": {"mode": mode}})
             }
@@ -406,7 +405,7 @@ impl PcExecutor {
                 .desktop
                 .launch(&op.get_str("app").unwrap_or_else(|| op.target.clone())),
 
-            // ── CLI backends: opencli (in-page DOM) ──
+            // ── external CLI backends: agent-reach/hex ──
             "web_status" => self.web.status()?,
             "web_state" => self.web.cmd(&["state"]),
             "web_extract" | "web_read" => self.web.cmd(&["extract"]),
@@ -482,7 +481,7 @@ impl PcExecutor {
                         .or_else(|| Some((rest.to_string(), "google".to_string())))
                 });
                 if let Some((q, site)) = parsed {
-                    if let Some(url) = web::OpenCli::search_url(&site, &q) {
+                    if let Some(url) = web::search_url(&site, &q) {
                         self.web.open_url(&url)?
                     } else {
                         json!({"ok": false, "error": {"message": format!("unknown search site: {site}")}})
@@ -575,7 +574,10 @@ impl PcExecutor {
                             continue;
                         }
                         if o.safety() == "confirm" && !allow_confirm {
-                            log.push_str(&format!("- {} skipped (needs confirmation)\n", o.operation()));
+                            log.push_str(&format!(
+                                "- {} skipped (needs confirmation)\n",
+                                o.operation()
+                            ));
                             continue;
                         }
                         let (ok, msg) = self.execute(o);

@@ -33,7 +33,9 @@ impl Provider {
 /// Selected cloud provider, or None to keep local-only ASR.
 pub fn provider() -> Option<Provider> {
     let mode = std::env::var("JARVIS_COMMAND_ASR").unwrap_or_else(|_| "auto".into());
-    let groq = std::env::var("GROQ_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false);
+    let groq = std::env::var("GROQ_API_KEY")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
     let azure = std::env::var("AZURE_SPEECH_KEY")
         .map(|k| !k.trim().is_empty())
         .unwrap_or(false);
@@ -110,9 +112,7 @@ fn groq(wav: &[u8]) -> Result<String, String> {
         )
         .send_bytes(&body)
         .map_err(|e| format!("groq request: {e}"))?;
-    let v: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("groq json: {e}"))?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("groq json: {e}"))?;
     v.get("text")
         .and_then(|t| t.as_str())
         .map(|s| s.trim().to_string())
@@ -131,15 +131,19 @@ fn azure(wav: &[u8]) -> Result<String, String> {
     let resp = agent()
         .post(&url)
         .set("Ocp-Apim-Subscription-Key", &key)
-        .set("Content-Type", "audio/wav; codecs=audio/pcm; samplerate=16000")
+        .set(
+            "Content-Type",
+            "audio/wav; codecs=audio/pcm; samplerate=16000",
+        )
         .set("Accept", "application/json")
         .send_bytes(wav)
         .map_err(|e| format!("azure request: {e}"))?;
-    let v: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("azure json: {e}"))?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| format!("azure json: {e}"))?;
     // {"RecognitionStatus":"Success","Display":"...","NBest":[{"Display":"..."}]}
-    let status = v.get("RecognitionStatus").and_then(|s| s.as_str()).unwrap_or("");
+    let status = v
+        .get("RecognitionStatus")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
     if status != "Success" {
         return Err(format!("azure: RecognitionStatus={status}"));
     }

@@ -352,7 +352,7 @@ find pizza restaurants	web_task
 search youtube for lofi beats	web_task
 search for rust tutorials on youtube	web_task
 youtube search for funny cats	web_task
-go to google and search for weather	launch_app|web_task
+go to google and search for weather	web_task
 search for laptops on amazon	web_task
 look up flights to paris	web_task
 what's the weather	web_task
@@ -652,7 +652,7 @@ open 3 tabs	new_tab|new_tab|new_tab
 what's the weather and should I bring a jacket	*
 find my resume and email it to john	find_file
 open downloads and sort the files	*
-open spotify and play some jazz	launch_app|web_task
+open spotify and play some jazz	web_task
 copy this and paste it into notepad	copy|paste
 screenshot this and save it to desktop	screenshot
 take a screenshot and describe it	screenshot

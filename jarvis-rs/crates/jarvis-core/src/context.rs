@@ -217,7 +217,7 @@ fn current_tabs() -> Vec<String> {
 }
 
 /// If the user is browsing a searchable site right now, return its site
-/// name (matching `exec::web::OpenCli::search_url` keys). Uses only the
+/// name (matching `web::search_url` keys). Uses only the
 /// cheap tabs probe — never the PowerShell foreground probe.
 pub fn current_search_site() -> Option<&'static str> {
     for tab in &current_tabs() {

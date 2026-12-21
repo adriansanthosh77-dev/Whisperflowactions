@@ -127,9 +127,9 @@ pub fn report() {
 
     println!("  external still in path: agent-reach (CLI), Ollama (Go), sherpa-onnx (C++ runtime binding)");
     println!(
-        "  browser backend: {} (CDP default; opencli explicit override only)",
+        "  browser backend: {} (CDP default; opencli removed)",
         web.backend_name()
     );
-    println!("  full-Rust status: phase 2 browser CDP default + browser open verified; opencli override pending deletion; LLM/runtime/features still to port");
+    println!("  full-Rust status: phase 2 browser CDP default + browser open verified; opencli removed; LLM/runtime/features still to port");
     println!("  note: this is an audit, not a claim that the app is fully Rust yet.");
 }
