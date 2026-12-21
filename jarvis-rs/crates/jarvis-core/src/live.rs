@@ -59,8 +59,18 @@ pub fn run(log_path: &str) -> Result<i32, String> {
         .unwrap_or_else(|| PathBuf::from("live_segments"));
     fs::create_dir_all(&segdir).map_err(|e| format!("create segdir {}: {e}", segdir.display()))?;
 
+    // HUD feed: the parent owns the WebSocket server; the child attaches as
+    // a client. Captions/states/verification events reach the HUD live.
+    let hud_port = crate::hud::start_server(9223);
+    if hud_port == 0 {
+        eprintln!("[live] WARN: could not bind HUD websocket on 9223-9227");
+    } else {
+        eprintln!("[live] hud feed on ws://127.0.0.1:{hud_port}");
+    }
     let mut cmd = Command::new(&exe);
     cmd.arg("wake")
+        .arg("--hud-port")
+        .arg(hud_port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

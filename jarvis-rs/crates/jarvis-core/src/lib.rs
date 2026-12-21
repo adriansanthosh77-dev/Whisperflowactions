@@ -6,9 +6,11 @@ pub mod context;
 pub mod doctor;
 pub mod exec;
 pub mod gemini_live;
+pub mod hud;
 pub mod intent;
 pub mod live;
 pub mod llm;
+pub mod cmdlog;
 pub mod memory;
 pub mod op;
 pub mod plan;
@@ -17,6 +19,7 @@ pub mod tts;
 pub mod tts_sherpa;
 pub mod validate;
 pub mod wake;
+pub mod wake_text;
 
 pub use op::Op;
 

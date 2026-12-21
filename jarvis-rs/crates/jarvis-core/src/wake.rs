@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use crate::exec::PcExecutor;
 use crate::tts;
+use crate::{cmdlog, hud};
+use serde_json::Value;
 
 const SAMPLE_RATE: i32 = 16000;
 /// Keyword phones for "hey jarvis" (HH EY JH AA R V IH S), two stress variants.
@@ -164,10 +166,12 @@ fn online_config(dir: &PathBuf) -> Result<OnlineRecognizerConfig, String> {
     cfg.model_config.provider = Some("cpu".into());
     cfg.decoding_method = Some("greedy_search".into());
     cfg.enable_endpoint = true;
-    // Endpoint on ~0.4 s trailing silence for normal utterances (rule2
-    // covers anything shorter than rule3); long dictation gets 0.8 s.
-    cfg.rule1_min_trailing_silence = 0.8;
-    cfg.rule2_min_trailing_silence = 0.4;
+    // Endpoint on ~0.8-0.9 s trailing silence: natural mid-command pauses
+    // are 300-700 ms, so the old 0.4 s split "open youtube" / "and search
+    // lo-fi" into two commands. Rule2 is the inter-utterance gap, kept at
+    // the same floor so a pause inside a command doesn't start a new one.
+    cfg.rule1_min_trailing_silence = 0.9;
+    cfg.rule2_min_trailing_silence = 0.9;
     cfg.rule3_min_utterance_length = 20.0;
     Ok(cfg)
 }
@@ -188,8 +192,10 @@ fn load(with_online: bool) -> Result<Asr, String> {
     vad_cfg.silero_vad = SileroVadModelConfig {
         model: Some(vad_model.to_string_lossy().into_owned()),
         threshold: 0.5,
-        min_silence_duration: 0.4,
-        min_speech_duration: 0.35,
+        min_silence_duration: 0.8,
+        // Short commands ("stop", "yes", "no") are ~0.3 s; the old 0.35 s
+        // floor dropped some of them before they could be transcribed.
+        min_speech_duration: 0.2,
         window_size: 512,
         max_speech_duration: 20.0,
     };
@@ -400,7 +406,7 @@ fn drain_transcripts(
     phase: &mut Phase,
     acked: &mut bool,
     last_kws_hit: &mut Instant,
-    cmd_tx: &mpsc::Sender<String>,
+    cmd_tx: &mpsc::Sender<Command>,
     asr_only: bool,
 ) {
     while let Ok((text, dur)) = resp_rx.try_recv() {
@@ -408,7 +414,16 @@ fn drain_transcripts(
             eprintln!("[wake] segment {dur:.2}s — no text");
         } else {
             eprintln!("[wake] heard ({dur:.2}s): {text}");
-            handle_utterance(text, phase, acked, last_kws_hit, cmd_tx, asr_only);
+            handle_utterance(
+                text,
+                dur,
+                "vad",
+                phase,
+                acked,
+                last_kws_hit,
+                &cmd_tx,
+                asr_only,
+            );
         }
     }
 }
@@ -510,7 +525,7 @@ enum Phase {
 /// JARVIS_WAKE_ASR_ONLY=1; JARVIS_WAKE_KWS_ONLY=1 skips Idle ASR entirely).
 /// Saying "hey jarvis <command>" in one breath executes immediately;
 /// "hey jarvis" alone arms a ~10 s window for the next utterance.
-pub fn run() -> Result<(), String> {
+pub fn run(hud_port: Option<u16>) -> Result<(), String> {
     let t0 = Instant::now();
     let asr = load(true)?;
     eprintln!("[wake] models loaded in {:.1}s", t0.elapsed().as_secs_f32());
@@ -532,21 +547,29 @@ pub fn run() -> Result<(), String> {
         None
     };
 
+    if let Some(port) = hud_port {
+        let url = format!("ws://127.0.0.1:{port}");
+        if hud::attach(&url) {
+            eprintln!("[wake] hud client attached to {url}");
+        } else {
+            eprintln!("[wake] WARN: no hud client at {url}; captions/logging still work");
+        }
+    }
     let mut phase = Phase::Idle;
     // Commands execute on a dedicated worker so a slow op (agent-desktop,
     // CDP, web_task agent loop) can never stall the audio loop — wake
     // words and command audio keep flowing while the previous command runs.
     // Commands queue and execute in order.
-    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     std::thread::spawn(move || {
         let mut worker = CommandWorker {
-            executor: PcExecutor::new(),
+            executor: std::sync::Arc::new(PcExecutor::new()),
             last_ops: Vec::new(),
             last_launch: None,
             last_launch_app: None,
         };
-        for text in cmd_rx.iter() {
-            worker.run(&text);
+        for cmd in cmd_rx.iter() {
+            worker.run(&cmd);
         }
     });
     let kws_stream = asr.kws.create_stream();
@@ -562,6 +585,7 @@ pub fn run() -> Result<(), String> {
             .map(|v| v == "streaming")
             .unwrap_or(false);
     let online_stream = asr.online.as_ref().map(|r| r.create_stream());
+    let mut online_samples: usize = 0;
     // Wake modes:
     //   default (hybrid) — KWS arms the listen window fast; transcript
     //     "jarvis"-family matches still work, but ambiguous ASR
@@ -665,17 +689,18 @@ pub fn run() -> Result<(), String> {
         // ~0.4 s after you stop talking, with no Parakeet decode on the path.
         if let (Some(rec), Some(stream)) = (&asr.online, &online_stream) {
             stream.accept_waveform(SAMPLE_RATE, &samples);
+            online_samples += samples.len();
             while rec.is_ready(stream) {
                 rec.decode(stream);
                 if let Some(res) = rec.get_result(stream) {
                     let ptext = res.text.trim().to_string();
-                    // Early wake: a strong "jarvis"-family match in the
-                    // partial arms the window immediately (the command, if
-                    // any, still waits for the endpoint event).
+                    // Early wake: a "jarvis"-family match in the partial arms
+                    // the window immediately (the command, if any, still
+                    // waits for the endpoint event).
                     if !ptext.is_empty()
                         && !kws_only
                         && matches!(phase, Phase::Idle)
-                        && wake_split(&ptext).map(|(_, s)| s).unwrap_or(false)
+                        && wake_split(&ptext).is_some()
                     {
                         eprintln!("[wake] streaming wake: {ptext}");
                         last_kws_hit = Instant::now();
@@ -689,6 +714,8 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 if rec.is_endpoint(stream) {
+                    let dur = online_samples as f32 / SAMPLE_RATE as f32;
+                    online_samples = 0;
                     let text = rec
                         .get_result(stream)
                         .map(|r| r.text.trim().to_string())
@@ -713,6 +740,8 @@ pub fn run() -> Result<(), String> {
                     } else {
                         handle_utterance(
                             text,
+                            dur,
+                            "streaming",
                             &mut phase,
                             &mut acked,
                             &mut last_kws_hit,
@@ -776,16 +805,70 @@ pub fn run() -> Result<(), String> {
     }
 }
 
+/// Utterances under 0.7 s that aren't on this list are fragments/noise and
+/// are discarded instead of being executed. Explicit short commands get a
+/// 0.25 s floor so "stop"/"yes"/"no" survive the VAD and endpoint rules.
+fn is_short_command(text: &str) -> bool {
+    const SHORT: &[&str] = &[
+        "stop",
+        "mute",
+        "unmute",
+        "yes",
+        "no",
+        "okay",
+        "ok",
+        "done",
+        "next",
+        "previous",
+        "back",
+        "forward",
+        "up",
+        "down",
+        "louder",
+        "quieter",
+        "close",
+        "open",
+        "help",
+        "cancel",
+        "sleep",
+        "wake",
+        "go",
+        "pause",
+        "play",
+        "resume",
+        "decrease",
+        "increase",
+        "close it",
+        "turn up",
+        "turn down",
+        "go back",
+        "go forward",
+        "next tab",
+        "close tab",
+        "open tab",
+        "shut up",
+        "thank you",
+        "thanks",
+    ];
+    let t = text
+        .trim()
+        .to_lowercase()
+        .trim_matches(|c: char| c == '?' || c == '!' || c == '.')
+        .trim()
+        .to_string();
+    SHORT.contains(&t.as_str())
+}
+
 /// Post-command follow-up window: after a command executes, stay in
-/// Listening for JARVIS_FOLLOWUP_SECS (default 30, 0 disables) so
+/// Listening for JARVIS_FOLLOWUP_SECS (default 8 s, 0 disables) so
 /// "open youtube" → "close it" / "type ..." works without re-saying the
-/// wake word. 5s is too short for real pauses and for a queued command that
-/// is still waiting behind a slow executor step.
+/// wake word. The old 30 s default let ambient speech and fragments queue
+/// as commands; 8 s bounds that while still covering a real pause.
 fn followup_or_idle() -> Phase {
     let secs = std::env::var("JARVIS_FOLLOWUP_SECS")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(30.0);
+        .unwrap_or(8.0);
     if secs <= 0.0 {
         Phase::Idle
     } else {
@@ -800,10 +883,12 @@ fn followup_or_idle() -> Phase {
 #[allow(clippy::too_many_arguments)]
 fn handle_utterance(
     text: String,
+    dur: f32,
+    source: &str,
     phase: &mut Phase,
     acked: &mut bool,
     last_kws_hit: &mut Instant,
-    cmd_tx: &mpsc::Sender<String>,
+    cmd_tx: &mpsc::Sender<Command>,
     asr_only: bool,
 ) {
     // JARVIS's own TTS reply gets picked up by the mic — don't let it
@@ -813,14 +898,20 @@ fn handle_utterance(
         if let Some(end) = tts::last_playback_end() {
             if end.elapsed() < Duration::from_millis(1000) {
                 eprintln!("[wake] ignored self-speech utterance");
-                // Re-arm so the user still has a window after JARVIS finishes.
-                let ext = Instant::now() + Duration::from_secs(5);
-                if ext > *deadline {
-                    *phase = Phase::Listening { deadline: ext };
-                }
+                cmdlog::discarded(&text, "jarvis self-speech", source, dur);
+                // The window stays open; don't extend it past its deadline.
+                let _ = deadline;
                 return;
             }
         }
+    }
+    // Very short clips that aren't recognised commands are noise/fragments,
+    // not commands. Explicit short commands ("stop", "yes") get a 0.25 s
+    // floor so they are never discarded by the VAD/endpoint rules.
+    if dur > 0.0 && dur < 0.7 && !is_short_command(&text) {
+        eprintln!("[wake] discarded short utterance ({dur:.2}s): {text}");
+        cmdlog::discarded(&text, "short utterance", source, dur);
+        return;
     }
     match *phase {
         Phase::Idle => {
@@ -842,7 +933,12 @@ fn handle_utterance(
                         deadline: Instant::now() + Duration::from_secs(10),
                     };
                 } else {
-                    let _ = cmd_tx.send(cmd);
+                    let _ = cmd_tx.send(Command {
+                        text: cmd,
+                        source: source.to_string(),
+                        phase: "idle",
+                        dur,
+                    });
                     *acked = false;
                     // Inline "hey jarvis open youtube" — keep a short
                     // follow-up window for "close it" style replies.
@@ -863,9 +959,19 @@ fn handle_utterance(
                     };
                     return;
                 }
-                let _ = cmd_tx.send(cmd);
+                let _ = cmd_tx.send(Command {
+                    text: cmd,
+                    source: source.to_string(),
+                    phase: "followup",
+                    dur,
+                });
             } else {
-                let _ = cmd_tx.send(text);
+                let _ = cmd_tx.send(Command {
+                    text: text.clone(),
+                    source: source.to_string(),
+                    phase: "followup",
+                    dur,
+                });
             }
             // Follow-up window instead of dropping straight to Idle —
             // consecutive commands don't each need the wake word.
@@ -875,76 +981,16 @@ fn handle_utterance(
     }
 }
 
-/// Split a transcript on the wake word. Parakeet often hears "hey jarvis"
-/// as "hey javis"/"hey service"/"hey hijab" etc — match phonetically close
-/// variants, requiring a greeting prefix for the ambiguous ones.
 /// Split a transcript on the wake word. Returns (command, is_strong):
 /// `is_strong` = matched an unambiguous "jarvis"-family word; ambiguous
 /// ASR mishearings ("service", "travis", "hijab"…) return false and only
 /// count when the KWS spotter recently fired.
+///
+/// The wake word must be a prefix. The remainder is returned verbatim —
+/// no words are deleted inside the command and no punctuation is stripped
+/// (URLs, decimals and quoted text survive). See `wake_text`.
 fn wake_split(text: &str) -> Option<(String, bool)> {
-    let lower = text.to_lowercase();
-    // Strong variants: safe to match anywhere.
-    for v in [
-        "jarvis", "javis", "jarviz", "jervis", "jervis", "javes", "jilis", "jarvis's",
-    ] {
-        if let Some(idx) = find_word(&lower, v) {
-            return Some((clean_remainder(&text[idx + v.len()..]), true));
-        }
-    }
-    // Ambiguous variants: require a greeting shortly before.
-    for v in ["service", "travis", "hijab", "jarvid", "charis"] {
-        if let Some(idx) = find_word(&lower, v) {
-            let prefix = &lower[..idx];
-            let window = &prefix[prefix.len().saturating_sub(20)..];
-            if window.contains("hey")
-                || window.contains("okay")
-                || window.contains("ok ")
-                || window.contains("hi ")
-                || window.trim().is_empty()
-                || prefix.trim().is_empty()
-            {
-                return Some((clean_remainder(&text[idx + v.len()..]), false));
-            }
-        }
-    }
-    None
-}
-
-/// Strip repeated wake words, greetings and punctuation from the text after
-/// the first wake token. Returns "" when nothing but wake words remain —
-/// i.e. a bare "hey jarvis" with no inline command.
-fn clean_remainder(rest: &str) -> String {
-    const WAKE_WORDS: &[&str] = &[
-        "jarvis", "javis", "javes", "jilis", "jarviz", "jervis", "jarvid", "charis", "service",
-        "travis", "hijab", "hey", "okay", "ok", "hi", "hello", "yo",
-    ];
-    let words: Vec<&str> = rest
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let kept: Vec<&str> = words
-        .iter()
-        .copied()
-        .filter(|w| !WAKE_WORDS.contains(&w.to_lowercase().as_str()))
-        .collect();
-    // Preserve original casing/spacing roughly: join kept words with spaces.
-    kept.join(" ")
-}
-
-fn find_word(hay: &str, needle: &str) -> Option<usize> {
-    let mut start = 0;
-    while let Some(i) = hay[start..].find(needle) {
-        let idx = start + i;
-        let before_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphabetic();
-        let after = idx + needle.len();
-        let after_ok = after >= hay.len() || !hay.as_bytes()[after].is_ascii_alphabetic();
-        if before_ok && after_ok {
-            return Some(idx);
-        }
-        start = idx + 1;
-    }
-    None
+    crate::wake_text::split_wake(text)
 }
 
 /// Debug: transcribe a WAV through the streaming recognizer and print each
@@ -1062,23 +1108,39 @@ pub fn test_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct Command {
+    text: String,
+    source: String,
+    phase: &'static str,
+    dur: f32,
+}
+
 struct CommandWorker {
-    executor: PcExecutor,
+    executor: std::sync::Arc<PcExecutor>,
     last_ops: Vec<crate::op::Op>,
     last_launch: Option<Instant>,
     last_launch_app: Option<String>,
 }
 
 impl CommandWorker {
-    fn run(&mut self, text: &str) {
+    fn run(&mut self, cmd: &Command) {
+        let text = &cmd.text;
         // Fire any due reminders before handling the new command.
         for due in crate::memory::due_reminders() {
             tts::speak_async(&format!("Reminder: {due}"));
         }
+        // Truthful log + HUD: every utterance starts a record and a HUD event,
+        // before any op runs, so a crash mid-command is still visible.
+        cmdlog::record(cmdlog::command_start(text, &cmd.source, cmd.phase, cmd.dur));
+        hud::caption(text, true);
+        hud::state("executing", &text.to_lowercase());
         let plan_t0 = Instant::now();
         let (tier, planned) = crate::plan_with_tier(text);
         let plan_ms = plan_t0.elapsed().as_secs_f32() * 1000.0;
         if planned.is_empty() {
+            cmdlog::record(cmdlog::command_end(text, tier, plan_ms, &[], false, None, false));
+            hud::command(text, tier, &[], false, "failed");
+            hud::state("error", "no command understood");
             tts::speak_async("I didn't catch a command.");
             self.last_ops.clear();
             self.last_launch = None;
@@ -1141,6 +1203,8 @@ impl CommandWorker {
         ];
         let mut all_ok = true;
         let mut reply: Option<String> = None;
+        let mut op_values: Vec<Value> = Vec::new();
+        let mut op_names: Vec<String> = Vec::new();
         let exec_t0 = Instant::now();
         for op in &ops {
             let operation = op.operation();
@@ -1148,6 +1212,8 @@ impl CommandWorker {
             let (ok, msg) = self.executor.execute(op);
             let op_ms = op_t0.elapsed().as_secs_f32() * 1000.0;
             all_ok &= ok;
+            op_values.push(cmdlog::op_result(operation.as_str(), ok, op_ms, &msg));
+            op_names.push(operation.clone());
             if ok && INFO_OPS.contains(&operation.as_str()) {
                 reply = Some(msg.chars().take(400).collect());
             }
@@ -1165,6 +1231,30 @@ impl CommandWorker {
             "[wake] done tier={tier} plan={plan_ms:.0}ms exec={:.0}ms",
             exec_t0.elapsed().as_secs_f32() * 1000.0
         );
+        // Record the outcome and update the HUD. Verification is a separate
+        // event: the executor's ok flag is not the same as a readback.
+        cmdlog::record(cmdlog::command_end(
+            text,
+            tier,
+            plan_ms,
+            &op_values,
+            all_ok,
+            reply.as_deref(),
+            crate::reflex::is_learnable(tier) && all_ok,
+        ));
+        hud::command(
+            text,
+            tier,
+            &op_names,
+            all_ok,
+            if all_ok { "done" } else { "failed" },
+        );
+        if all_ok {
+            hud::state("success", &text.to_lowercase());
+        } else {
+            hud::state("error", &text.to_lowercase());
+        }
+        spawn_verification(Arc::clone(&self.executor), text.to_string(), ops.clone());
         // Learn: promote successful slow-path plans into reflexes so the
         // next occurrence replays instantly.
         if all_ok && crate::reflex::is_learnable(tier) {
@@ -1189,6 +1279,54 @@ impl CommandWorker {
     }
 }
 
+fn spawn_verification(
+    executor: std::sync::Arc<PcExecutor>,
+    transcript: String,
+    ops: Vec<crate::op::Op>,
+) {
+    std::thread::spawn(move || {
+        for op in ops
+            .iter()
+            .filter(|o| o.operation() == "launch_app" || o.operation() == "type" || o.operation() == "desktop_type")
+        {
+            let app = op.get_str("app").unwrap_or_default();
+            if app.is_empty() {
+                continue;
+            }
+            let (ok, detail) = if op.operation() == "launch_app" {
+                (
+                    wait_for(|| executor.verify_launch(&app), 3000),
+                    format!("window for {app} present after launch"),
+                )
+            } else {
+                let text = op.get_str("text").unwrap_or_default();
+                (
+                    wait_for(|| executor.verify_typed(&app, &text), 2000),
+                    format!("field text in {app} contains {text:?}"),
+                )
+            };
+            let event = cmdlog::verification(&transcript, op.operation().as_str(), ok, &detail);
+            cmdlog::record(event.clone());
+            crate::hud::verification_event(&transcript, op.operation().as_str(), ok, &detail);
+            eprintln!("[wake] verify {} {app}: {ok} — {detail}", op.operation());
+        }
+    });
+}
+
+/// Poll a predicate until true or the timeout elapses. Readbacks are slow
+/// (a separate agent-desktop process), so this runs off the audio/worker path.
+fn wait_for<F: Fn() -> bool>(f: F, timeout_ms: u64) -> bool {
+    let start = Instant::now();
+    loop {
+        if f() {
+            return true;
+        }
+        if start.elapsed() >= Duration::from_millis(timeout_ms) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
 fn write_wav16(path: &str, samples: &[f32], rate: i32) -> bool {
     use std::io::Write;
     let data_len = (samples.len() * 2) as u32;
@@ -1266,13 +1404,23 @@ mod followup_tests {
             .output();
         std::thread::sleep(std::time::Duration::from_secs(1));
         let mut worker = CommandWorker {
-            executor: PcExecutor::new(),
+            executor: std::sync::Arc::new(PcExecutor::new()),
             last_ops: Vec::new(),
             last_launch: None,
             last_launch_app: None,
         };
-        worker.run("open notepad");
-        worker.run("type hello from worker");
+        worker.run(&super::Command {
+            text: "open notepad".into(),
+            source: "test".into(),
+            phase: "idle",
+            dur: 1.0,
+        });
+        worker.run(&super::Command {
+            text: "type hello from worker".into(),
+            source: "test".into(),
+            phase: "followup",
+            dur: 1.0,
+        });
         std::thread::sleep(std::time::Duration::from_secs(1));
         let vals = notepad_values();
         eprintln!("notepad values: {vals:?}");

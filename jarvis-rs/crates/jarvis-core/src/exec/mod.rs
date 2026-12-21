@@ -24,6 +24,19 @@ pub struct PcExecutor {
 }
 
 impl PcExecutor {
+    /// Readback for a launch: does the app now have at least one window?
+    pub fn verify_launch(&self, app: &str) -> bool {
+        !self.desktop.list_windows(app).is_empty()
+    }
+
+    /// Readback for typing: does any accessible field value contain `text`?
+    pub fn verify_typed(&self, app: &str, text: &str) -> bool {
+        let env = self.desktop.snapshot(app);
+        let mut vals = Vec::new();
+        crate::exec::desktop::collect_values(&env, &mut vals);
+        vals.iter().any(|v| v.contains(text))
+    }
+
     pub fn new() -> Self {
         Self {
             native: Mutex::new(native::Native::new()),

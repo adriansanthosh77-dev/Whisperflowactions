@@ -211,33 +211,20 @@ const COMMON_APPS: &[&str] = &[
 /// Normalize a transcript for matching: lowercase, strip trailing
 /// punctuation, and peel leading filler ("can you", "please", wake words…).
 pub(crate) fn normalize(raw: &str) -> String {
-    let mut t = raw.trim().to_lowercase();
+    // Wake word is stripped only as a prefix; the command text is matched
+    // lowercased but otherwise untouched (wake_text never deletes words).
+    let mut t = match crate::wake_text::split_wake(raw) {
+        Some((cmd, _)) => cmd.to_lowercase(),
+        None => raw.trim().to_lowercase(),
+    };
+    // Trailing sentence punctuation is a routing convenience only; content
+    // ops (type/dictate) read the raw transcript instead so URLs/decimals/
+    // quotes keep their exact punctuation.
     while t.ends_with(|c: char| matches!(c, '?' | '!' | '.' | ',' | ';' | ':' | '"' | '\'')) {
         t.pop();
     }
     if let Some(rest) = t.strip_suffix(" please") {
         t = rest.trim_end().to_string();
-    }
-    // Wake words can appear mid-utterance when the listener hands us a whole
-    // segment ("then hey jarvis, open youtube …") — strip them anywhere.
-    for w in [
-        "hey jarvis",
-        "ok jarvis",
-        "okay jarvis",
-        "hi jarvis",
-        "yo jarvis",
-        "hey javis",
-        "ok javis",
-        "okay javis",
-        "hi javis",
-        "hey jarviz",
-        "ok jarviz",
-        "hey jervis",
-        "jarvis please",
-    ] {
-        if t.contains(w) {
-            t = t.replace(w, " ");
-        }
     }
     t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut t = t.trim().to_string();
@@ -257,13 +244,6 @@ pub(crate) fn normalize(raw: &str) -> String {
         "ok ",
         "hi ",
         "hello ",
-        "jarvis ",
-        "javis ",
-        "javes ",
-        "jilis ",
-        "jarviz ",
-        "jervis ",
-        "service ",
         "i want you to ",
         "i need you to ",
         "i'd like you to ",
@@ -295,10 +275,69 @@ pub(crate) fn normalize(raw: &str) -> String {
     t
 }
 
+/// Parse a spoken/digit count: "3", "two", "twenty". Used for tab counts so
+/// "open two tabs" works without the user saying digits.
+fn parse_count(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<usize>() {
+        return Some(n);
+    }
+    const WORDS: &[&str] = &[
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+    ];
+    WORDS.iter().position(|w| *w == s)
+}
+
 pub fn fast_plan(raw: &str) -> Vec<Op> {
     let t = normalize(raw);
     if t.is_empty() {
         return vec![];
+    }
+
+    // "open two tabs" / "open 3 tabs" → N native new_tab ops (spoken counts).
+    // An unknown count word ("open several tabs") is refused rather than
+    // turned into a launch of an app literally named "several tabs".
+    if let Some(c) = caps(&re(r"(?i)^open\s+([a-z]+|\d+)\s+(?:new\s+)?tabs?$"), &t) {
+        if let Some(n) = parse_count(&c[1]).map(|n| n.clamp(1, 10)) {
+            return (0..n)
+                .map(|_| {
+                    let mut d = OpData::new();
+                    d.insert("operation".into(), "new_tab".into());
+                    op("new_tab", "", d, 0.95, raw)
+                })
+                .collect();
+        }
+        // "open a/new/the [new] tab" is the single-tab rule, not a count.
+        // Anything else with an unknown count word ("open several tabs") is
+        // refused rather than launched as an app named after the count.
+        let article = matches!(c[1].to_lowercase().as_str(), "a" | "an" | "the" | "new");
+        if !article
+            && !re(r"(?i)^open\s+(?:a|another|the)\s+(?:new\s+)?tab$")
+                .is_match(&t)
+                .unwrap_or(false)
+        {
+            return vec![];
+        }
     }
 
     // ── browser tabs and form fields (deterministic, before generic switches) ──
@@ -480,6 +519,28 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
                 preserve_first(raw, &clean_web_text(&c[1])).into(),
             );
             return vec![op("desktop_type", "", d, 0.94, raw)];
+        }
+    }
+
+    // ── dictated text with no target: "type hi and bye" ──
+    // Take the rest of the RAW transcript so "and", URLs, decimals and quotes
+    // are preserved verbatim. The targeted "type X in Y" rule above wins when
+    // an app/field is named.
+    if let Some(c) = caps(&re(r"(?i)^(?:type|enter|write)\s+(.+)$"), raw) {
+        let text = c[1].trim();
+        let low = text.to_lowercase();
+        let has_target =
+            low.starts_with("in ") || low.starts_with("into ") || low.starts_with("to ");
+        // Correspondence/agent-shaped requests are not dictation: "write an
+        // email to my boss" must reach chat/LLM, not type into a field.
+        const CORRESPONDENCE: &[&str] =
+            &["email", "e-mail", "mail", "letter", "draft"];
+        let is_correspondence = CORRESPONDENCE.iter().any(|k| low.contains(k));
+        if !text.is_empty() && !has_target && !is_correspondence {
+            let mut d = OpData::new();
+            d.insert("operation".into(), "type".into());
+            d.insert("text".into(), text.to_string().into());
+            return vec![op("type", text, d, 0.90, raw)];
         }
     }
 
@@ -1548,14 +1609,6 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
             };
             return vec![web_task(raw, goal, OpData::new())];
         }
-    }
-
-    // ── multi-step conjunction → needs LLM planner ──
-    if [" and ", " then ", " after that "]
-        .iter()
-        .any(|c| t.contains(c))
-    {
-        return vec![];
     }
 
     // ── story requests (chat, not chat_reflex) ──

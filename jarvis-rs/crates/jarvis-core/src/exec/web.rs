@@ -489,7 +489,10 @@ pub fn browser_open(url: &str) -> i32 {
                         Ok(v) => {
                             let installed = w.cmd(&["eval", include_str!("collector.js")]);
                             if installed.get("ok").and_then(Value::as_bool) != Some(true) {
-                                eprintln!("warning: collector install after navigation failed: {}", super::cli::message_of(&installed));
+                                eprintln!(
+                                    "warning: collector install after navigation failed: {}",
+                                    super::cli::message_of(&installed)
+                                );
                             }
                             println!("{}", super::cli::message_of(&v));
                             0
@@ -610,7 +613,10 @@ pub fn browser_open(url: &str) -> i32 {
                 Ok(v) => {
                     let installed = w.cmd(&["eval", include_str!("collector.js")]);
                     if installed.get("ok").and_then(Value::as_bool) != Some(true) {
-                        eprintln!("warning: collector install after navigation failed: {}", super::cli::message_of(&installed));
+                        eprintln!(
+                            "warning: collector install after navigation failed: {}",
+                            super::cli::message_of(&installed)
+                        );
                     }
                     println!("{}", super::cli::message_of(&v));
                     0

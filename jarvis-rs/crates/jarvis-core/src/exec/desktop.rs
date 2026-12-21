@@ -269,6 +269,30 @@ impl AgentDesktop {
     }
 }
 
+/// Snapshot every accessible `value` (field text) in an agent-desktop
+/// envelope, recursively. Used for effect readback: after typing into an
+/// app we re-read the tree and check the text actually landed.
+pub(crate) fn collect_values(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            if let Some(val) = o.get("value").and_then(|v| v.as_str()) {
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                }
+            }
+            for x in o.values() {
+                collect_values(x, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                collect_values(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_envelope(out: RunOutput) -> Value {
     if out.timed_out {
         return json!({"ok": false, "error": {"message": "agent-desktop timed out"}});

@@ -135,7 +135,19 @@ fn main() {
     }
 
     if args[0] == "wake" {
-        if let Err(e) = jarvis_core::wake::run() {
+        // `jarvis wake` (standalone) and `jarvis live` (HUD feed). The port
+        // is optional: without it there is no HUD client, logs still work.
+        let mut hud_port: Option<u16> = None;
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--hud-port" && i + 1 < args.len() {
+                hud_port = args[i + 1].parse().ok();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if let Err(e) = jarvis_core::wake::run(hud_port) {
             eprintln!("wake error: {e}");
             std::process::exit(1);
         }

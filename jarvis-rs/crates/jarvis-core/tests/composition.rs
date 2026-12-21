@@ -102,6 +102,33 @@ fn does_not_split_search_terms() {
 }
 
 #[test]
+fn dictated_and_is_not_a_conjunction() {
+    // Regression: "type hi and bye" must be one type op with the text intact,
+    // not a conjunction split and not a bail-out to chat/LLM.
+    let ops = plan::fast_plan("type hi and bye");
+    assert_eq!(ops_names(&ops), "type");
+    assert_eq!(ops[0].get_str("text").unwrap(), "hi and bye");
+    let ops = plan::fast_plan("type visit https://x.test/a?b=1.5 and say hi");
+    assert_eq!(ops_names(&ops), "type");
+    assert_eq!(
+        ops[0].get_str("text").unwrap(),
+        "visit https://x.test/a?b=1.5 and say hi"
+    );
+}
+
+#[test]
+fn spoken_number_words_open_tabs() {
+    let ops = plan::fast_plan("open two tabs");
+    assert_eq!(ops.len(), 2);
+    assert!(ops.iter().all(|o| o.operation() == "new_tab"));
+    let ops = plan::fast_plan("open three new tabs");
+    assert_eq!(ops.len(), 3);
+    assert!(ops.iter().all(|o| o.operation() == "new_tab"));
+    // "open several tabs" must not silently become one tab.
+    assert!(plan::fast_plan("open several tabs").is_empty());
+}
+
+#[test]
 fn single_open_is_not_composed() {
     assert!(compose::plan_composed("open notepad").is_none());
     assert_eq!(ops_names(&plan::fast_plan("open notepad")), "launch_app");

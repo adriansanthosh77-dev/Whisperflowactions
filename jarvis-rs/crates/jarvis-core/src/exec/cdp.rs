@@ -186,7 +186,11 @@ impl Cdp {
         Ok(cdp)
     }
 
-    fn connect_inner(port: u16, hint: Option<&str>, install: bool) -> Result<(Cdp, Target), String> {
+    fn connect_inner(
+        port: u16,
+        hint: Option<&str>,
+        install: bool,
+    ) -> Result<(Cdp, Target), String> {
         let targets = Self::targets(port)?;
         let pages: Vec<Target> = targets
             .into_iter()
@@ -329,7 +333,10 @@ impl Cdp {
     /// The launcher uses this so the page opened by `browser open` already
     /// has the collector before its own scripts run.
     pub fn add_new_document_script(&mut self, source: &str) -> Result<Value, String> {
-        self.request("Page.addScriptToEvaluateOnNewDocument", json!({"source": source}))
+        self.request(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": source}),
+        )
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
