@@ -134,8 +134,9 @@ fn timing_enabled() -> bool {
 fn gen_to_wav(tts: &OfflineTts, gen: &GenerationConfig, text: &str) -> Result<Vec<u8>, String> {
     let path = std::env::temp_dir().join(format!("jarvis_local_tts_{}.wav", std::process::id()));
     let t0 = std::time::Instant::now();
+    let normalized = crate::tts::normalize_tts_pub(text);
     let audio = tts
-        .generate_with_config(text, gen, None::<fn(&[f32], f32) -> bool>)
+        .generate_with_config(normalized.as_str(), gen, None::<fn(&[f32], f32) -> bool>)
         .ok_or("tts generation failed")?;
     if timing_enabled() {
         let secs = audio.samples().len() as f32 / audio.sample_rate().max(1) as f32;

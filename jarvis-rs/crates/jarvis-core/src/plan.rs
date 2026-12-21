@@ -575,6 +575,23 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         }
     }
 
+    // "go to/switch to the next|previous tab" → native tab hotkeys. Must
+    // run before the generic switch-to-app pattern, which would otherwise
+    // emit switch_window with target "next".
+    if let Some(c) = caps(
+        &re(r"(?i)^(?:go|switch)\s+to\s+(?:the\s+)?(next|previous|prev)\s+tab$"),
+        &t,
+    ) {
+        let operation = if c[1].eq_ignore_ascii_case("next") {
+            "next_tab"
+        } else {
+            "prev_tab"
+        };
+        let mut d = OpData::new();
+        d.insert("operation".into(), operation.into());
+        return vec![op(operation, "", d, 0.97, raw)];
+    }
+
     // ── switch to app/window ──
     for pat in [
         r"(?i)^switch\s+(?:to\s+)?(?:the\s+)?(.+?)(?:\s+(?:window|app|tab))?$",
@@ -586,7 +603,13 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
                 let app = clean_app(&c[1]);
                 // "go to top/bottom" is page scroll; "go/switch to tab N" is
                 // handled by the tab-switch pattern below — don't steal them.
-                if matches!(app.as_str(), "top" | "bottom") || app.starts_with("tab") {
+                // "go to the next tab" must reach next_tab, not switch_window.
+                if matches!(
+                    app.as_str(),
+                    "top" | "bottom" | "next" | "prev" | "previous" | "new" | "close" | "last"
+                        | "first" | "second" | "third" | "fourth"
+                ) || app.starts_with("tab")
+                {
                     continue;
                 }
                 let url = if app.contains('.') && !app.ends_with(' ') {

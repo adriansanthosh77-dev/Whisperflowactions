@@ -791,3 +791,5 @@ open settings	open_settings
 open display settings	launch_app
 open note pad	launch_app
 open note-pad	launch_app
+go to the next tab	next_tab
+switch to the previous tab	prev_tab

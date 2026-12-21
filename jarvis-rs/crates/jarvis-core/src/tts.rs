@@ -83,6 +83,10 @@ fn audio_player() -> Option<std::sync::mpsc::Sender<Vec<u8>>> {
 /// Play WAV bytes — queued on the persistent player when available,
 /// PowerShell SoundPlayer as fallback.
 pub(crate) fn play_wav(bytes: &[u8]) -> Result<(), String> {
+    // JARVIS_TTS_MUTE=1: synthesize but skip playback — used by sims/tests.
+    if env::var_os("JARVIS_TTS_MUTE").is_some() {
+        return Ok(());
+    }
     if let Some(tx) = audio_player() {
         if tx.send(bytes.to_vec()).is_ok() {
             PLAY_QUEUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -193,6 +197,11 @@ fn normalize_tts(text: &str) -> String {
     out
 }
 
+/// Public wrapper so tts_sherpa (and tests) share the same normalization.
+pub fn normalize_tts_pub(text: &str) -> String {
+    normalize_tts(text)
+}
+
 fn digits_run_words(run: &str) -> String {
     if run.contains(':') {
         // Time-like "5:16" → "five sixteen" (AM/PM letters pass through).
@@ -291,8 +300,9 @@ fn edge_speak(text: &str) -> Result<(), String> {
         volume: 0,
     };
     let mut client = msedge_tts::tts::client::connect().map_err(|e| e.to_string())?;
+    let normalized = normalize_tts(text);
     let audio = client
-        .synthesize(text, &config)
+        .synthesize(normalized.as_str(), &config)
         .map_err(|e| e.to_string())?;
     if audio.audio_bytes.is_empty() {
         return Err("empty audio".into());
