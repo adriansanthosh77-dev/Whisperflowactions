@@ -92,6 +92,18 @@ BROWSER_PROFILE_PATH=C:\Users\YourUser\AppData\Local\JARVIS\profile
 ```
 
 ### 3. Run
+
+Canonical voice path is the Rust binary in `jarvis-rs/`:
+
+```powershell
+cd jarvis-rs
+cargo build --release -p jarvis
+.\target\release\jarvis.exe live    # HUD + wake-word voice loop
+```
+
+`run_jarvis.bat` / `run_jarvis.ps1` launch `jarvis live` by default;
+pass `--python` (or set `JARVIS_PYTHON=1`) for the legacy Python pipeline:
+
 ```powershell
 python core\orchestrator.py
 ```

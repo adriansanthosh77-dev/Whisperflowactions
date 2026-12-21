@@ -10,6 +10,24 @@ echo         JARVIS - Just A Rather Very Intelligent System
 echo ==================================================================
 echo.
 
+:: ── Canonical path: jarvis-rs (Rust). Use --python or JARVIS_PYTHON=1
+::    for the legacy Python pipeline below. ──
+if /i "%~1"=="--python" goto legacy
+if /i "%~1"=="-python" goto legacy
+if "%JARVIS_PYTHON%"=="1" goto legacy
+if exist "jarvis-rs\target\release\jarvis.exe" (
+    echo [....] Starting JARVIS ^(jarvis-rs / Rust^)...
+    "jarvis-rs\target\release\jarvis.exe" live
+    echo.
+    echo JARVIS has shut down.
+    pause
+    exit /b 0
+)
+echo [WARN] jarvis.exe not built - falling back to legacy Python.
+echo        Build with: cd jarvis-rs ^&^& cargo build --release -p jarvis
+echo.
+
+:legacy
 :: Kill any leftover processes from previous run
 taskkill /f /fi "WINDOWTITLE eq JARVIS*" /im electron.exe >nul 2>&1
 powershell -NoProfile -Command "Get-Process -Name python* -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'orchestrator' } | Stop-Process -Force" >nul 2>&1

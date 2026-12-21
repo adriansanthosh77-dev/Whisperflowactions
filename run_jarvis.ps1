@@ -1,4 +1,29 @@
-# run_jarvis.ps1
+# run_jarvis.ps1 — canonical Rust voice path (jarvis-rs).
+# Pass -Python or set $env:JARVIS_PYTHON=1 for the legacy Python pipeline.
+
+param([switch]$Python)
+
+$jarvisExe = Join-Path $PSScriptRoot "jarvis-rs\target\release\jarvis.exe"
+$usePython = $Python -or ($env:JARVIS_PYTHON -eq "1")
+
+if (-not $usePython) {
+    if ($args -contains "--doctor") {
+        & $jarvisExe doctor
+        exit $LASTEXITCODE
+    }
+    if (-not (Test-Path $jarvisExe)) {
+        Write-Host "ERROR: jarvis.exe not built." -ForegroundColor Red
+        Write-Host "Build it with: cd jarvis-rs; cargo build --release -p jarvis" -ForegroundColor Yellow
+        Write-Host "Or run the legacy Python pipeline: .\run_jarvis.ps1 -Python" -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host "Launching JARVIS (jarvis-rs)..." -ForegroundColor Cyan
+    & $jarvisExe live
+    exit $LASTEXITCODE
+}
+
+# ── legacy Python pipeline ──────────────────────────────────────────
+Write-Host "Launching JARVIS (legacy Python pipeline)..." -ForegroundColor Cyan
 
 Write-Host "Checking requirements..." -ForegroundColor Cyan
 
