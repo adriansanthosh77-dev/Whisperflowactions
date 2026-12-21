@@ -127,6 +127,104 @@ fn speak_powershell(text: &str) {
     );
 }
 
+// ── Number normalization ─────────────────────────────────────────────
+// Neural TTS mangles bare digits ("5:16 PM" came out garbled). Replies are
+// short and formulaic, so expanding numbers to words is cheap and safe.
+
+const ONES: &[&str] = &[
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "nineteen",
+];
+const TENS: &[&str] = &[
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+fn num_words(n: u64) -> String {
+    if n < 20 {
+        return ONES[n as usize].to_string();
+    }
+    if n < 100 {
+        let (t, o) = ((n / 10) as usize, (n % 10) as usize);
+        return if o == 0 {
+            TENS[t].to_string()
+        } else {
+            format!("{} {}", TENS[t], ONES[o])
+        };
+    }
+    if n < 1000 {
+        let (h, r) = (n / 100, n % 100);
+        return if r == 0 {
+            format!("{} hundred", ONES[h as usize])
+        } else {
+            format!("{} hundred {}", ONES[h as usize], num_words(r))
+        };
+    }
+    if n < 1_000_000 {
+        let (th, r) = (n / 1000, n % 1000);
+        return if r == 0 {
+            format!("{} thousand", num_words(th))
+        } else {
+            format!("{} thousand {}", num_words(th), num_words(r))
+        };
+    }
+    n.to_string()
+}
+
+/// Expand digit runs to words: "5:16 PM" → "five sixteen PM",
+/// "3.5" → "three point five", "100" → "one hundred".
+fn normalize_tts(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && matches!(chars[i], '0'..='9' | ':' | '.' | ',') {
+                i += 1;
+            }
+            let run: String = chars[start..i].iter().collect();
+            out.push_str(&digits_run_words(&run));
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn digits_run_words(run: &str) -> String {
+    if run.contains(':') {
+        // Time-like "5:16" → "five sixteen" (AM/PM letters pass through).
+        return run
+            .split(':')
+            .map(|p| p.trim().parse::<u64>().map(num_words).unwrap_or_else(|_| p.to_string()))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    if run.contains('.') {
+        let mut parts = run.splitn(2, '.');
+        let int = parts.next().unwrap_or("0").replace(',', "");
+        let frac = parts.next().unwrap_or("");
+        let mut s = int.parse::<u64>().map(num_words).unwrap_or_else(|_| int);
+        if !frac.is_empty() {
+            s.push_str(" point");
+            for d in frac.chars() {
+                if d.is_ascii_digit() {
+                    s.push(' ');
+                    s.push_str(ONES[d.to_digit(10).unwrap() as usize]);
+                }
+            }
+        }
+        return s;
+    }
+    let cleaned = run.replace(',', "");
+    cleaned
+        .parse::<u64>()
+        .map(num_words)
+        .unwrap_or_else(|_| run.to_string())
+}
+
 /// Speak text aloud. Backend order is controlled by JARVIS_TTS:
 ///   pocket | supertonic | edge | system | auto (default)
 /// auto tries local sherpa-onnx models first, then Edge, then System.Speech.
@@ -135,6 +233,8 @@ pub fn speak(text: &str) -> bool {
     if text.trim().is_empty() {
         return false;
     }
+    let normalized = normalize_tts(text);
+    let text = normalized.as_str();
     match env::var("JARVIS_TTS")
         .unwrap_or_else(|_| "auto".into())
         .as_str()
@@ -354,4 +454,19 @@ pub fn status() -> serde_json::Value {
         "tts_backend_env": env::var("JARVIS_TTS").unwrap_or_else(|_| "auto".into()),
         "local_tts": crate::tts_sherpa::probe(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_become_words() {
+        assert_eq!(normalize_tts("It's 5:16 PM."), "It's five sixteen PM.");
+        assert_eq!(normalize_tts("Battery is at 100%."), "Battery is at one hundred%.");
+        assert_eq!(normalize_tts("open 3 tabs"), "open three tabs");
+        assert_eq!(normalize_tts("pi is 3.14"), "pi is three point one four");
+        assert_eq!(normalize_tts("1,000 files"), "one thousand files");
+        assert_eq!(normalize_tts("no digits here"), "no digits here");
+    }
 }

@@ -102,12 +102,35 @@ fn plan_plain_tiered(text: &str) -> (&'static str, Vec<Op>) {
     let llm_ops = if std::env::var("JARVIS_NO_LLM").is_ok() {
         Vec::new()
     } else {
-        llm::plan_llm_checked(text)
+        llm_plan_with_budget(text)
     };
     if !llm_ops.is_empty() {
         return ("llm", llm_ops);
     }
     ("fallback", llm::smart_fallback(text))
+}
+
+/// Run the LLM planner on a worker thread with a hard budget. Unreachable
+/// backends (dead Ollama, flaky VPN to Groq) otherwise stall a voice command
+/// for minutes; past the budget we fall through to smart_fallback instead.
+/// JARVIS_LLM_BUDGET_MS overrides the default (12 s).
+fn llm_plan_with_budget(text: &str) -> Vec<Op> {
+    let budget_ms: u64 = std::env::var("JARVIS_LLM_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12_000);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = text.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(llm::plan_llm_checked(&t));
+    });
+    match rx.recv_timeout(std::time::Duration::from_millis(budget_ms)) {
+        Ok(ops) => ops,
+        Err(_) => {
+            eprintln!("[plan] llm tier exceeded {budget_ms}ms budget — fallback");
+            Vec::new()
+        }
+    }
 }
 
 fn log_plan(tier: &str, ops: &[Op]) {
