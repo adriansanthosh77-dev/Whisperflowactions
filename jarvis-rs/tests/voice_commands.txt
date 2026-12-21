@@ -793,3 +793,8 @@ open note pad	launch_app
 open note-pad	launch_app
 go to the next tab	next_tab
 switch to the previous tab	prev_tab
+set a timer for 5 minutes	reminder
+timer for two minutes	reminder
+start a timer for 10 minutes	reminder
+remind me in 5 minutes to stretch	reminder
+what is 20 percent of 50	web_task

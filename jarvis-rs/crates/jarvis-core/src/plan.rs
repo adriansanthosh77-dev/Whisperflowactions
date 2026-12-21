@@ -255,6 +255,11 @@ pub(crate) fn normalize(raw: &str) -> String {
         "now ",
         "then ",
         "so ",
+        "um ",
+        "uh ",
+        "erm ",
+        "hmm ",
+        "like ",
     ];
     loop {
         let mut hit = false;
@@ -1521,6 +1526,39 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
         }
     }
 
+    // ── timers: "set a timer for 5 minutes", "timer for two minutes" ──
+    // Maps onto reminder (speech at due time) — there is no separate
+    // countdown op, and teach_prompt was the previous outcome.
+    if let Some(c) = caps(
+        &re(r"(?i)^(?:(?:set|start|create)\s+)?(?:a\s+|an\s+|the\s+)?timer\s+(?:for\s+)?(.+?)$"),
+        &t,
+    ) {
+        if c.len() >= 2 {
+            if let Some(m) = caps(
+                &re(r"(?i)^(\d+|[a-z]+)\s*(seconds?|minutes?|mins?|hours?|hrs?)$"),
+                c[1].trim(),
+            ) {
+                if m.len() >= 3 {
+                    if let Some(amount) = parse_count(&m[1]) {
+                        let unit = m[2].to_lowercase();
+                        let delay = if unit.starts_with("sec") {
+                            amount as f64
+                        } else if unit.starts_with("min") {
+                            amount as f64 * 60.0
+                        } else {
+                            amount as f64 * 3600.0
+                        };
+                        let mut d = OpData::new();
+                        d.insert("operation".into(), "reminder".into());
+                        d.insert("text".into(), "Timer finished".into());
+                        d.insert("delay_seconds".into(), delay.into());
+                        return vec![op("reminder", "", d, 0.97, raw)];
+                    }
+                }
+            }
+        }
+    }
+
     // ── "open X and search Y" → browser task ──
     if let Some(c) = caps(
         &re(r"(?i)^open\s+(.+?)\s+and\s+search\s+(?:for\s+)?(.+)$"),
@@ -2313,6 +2351,16 @@ pub fn fast_plan(raw: &str) -> Vec<Op> {
     // Normalized to a "what is ..." Google query — the answer card shows the
     // result. Anchored patterns only, so dictated text is unaffected.
     {
+        // "what is 20 percent of 50" — Google answers percent-of directly.
+        let percent = re(
+            r"(?i)^(?:(?:what\s+is|what's|whats|calculate|compute)\s+)?(\d+(?:\.\d+)?)\s*percent\s+of\s+(\d+(?:\.\d+)?)$",
+        );
+        if let Some(c) = caps(&percent, &t) {
+            if c.len() >= 3 {
+                let q = format!("what is {} percent of {}", c[1], c[2]);
+                return vec![web_task(raw, format!("search for {q}"), OpData::new())];
+            }
+        }
         let infix = re(
             r"(?i)^(?:(?:what\s+is|what's|whats|calculate|compute|solve|how\s+much\s+is)\s+)?(\d+(?:\.\d+)?)\s*(\*\*?|times|multiplied\s+by|\+|plus|minus|added\s+to|divided\s+by|/|over)\s*(\d+(?:\.\d+)?)$",
         );

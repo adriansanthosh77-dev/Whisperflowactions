@@ -268,7 +268,7 @@ impl Native {
     }
 
     pub fn resolution(&self) -> Value {
-        let r = self.ps("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size.ToString()");
+        let r = self.ps("Add-Type -AssemblyName System.Windows.Forms; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size; \"$($b.Width)x$($b.Height)\"");
         if r.is_empty() {
             return json!({"ok": false, "error": {"message": "could not determine resolution"}});
         }

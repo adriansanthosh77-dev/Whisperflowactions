@@ -88,6 +88,7 @@ fn agent() -> ureq::Agent {
 fn groq(wav: &[u8]) -> Result<String, String> {
     let key = std::env::var("GROQ_API_KEY").map_err(|_| "GROQ_API_KEY not set")?;
     let model = std::env::var("GROQ_ASR_MODEL").unwrap_or_else(|_| "whisper-large-v3-turbo".into());
+    let lang = std::env::var("GROQ_ASR_LANG").unwrap_or_else(|_| "en".into());
     let boundary = "----jarvisasr7f3a9c";
     let mut body = Vec::with_capacity(wav.len() + 512);
     body.extend_from_slice(
@@ -99,7 +100,7 @@ fn groq(wav: &[u8]) -> Result<String, String> {
     body.extend_from_slice(wav);
     body.extend_from_slice(
         format!(
-            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}--\r\n"
+            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n--{boundary}--\r\n"
         )
         .as_bytes(),
     );
@@ -169,9 +170,16 @@ pub fn transcribe(samples: &[f32]) -> Option<String> {
         Provider::Azure => azure(&wav),
     };
     match r {
-        Ok(t) if !t.is_empty() => {
+        // Whisper hallucinates fluent non-English text on noise/music —
+        // JARVIS is English-only, so a transcript with no Latin letters is
+        // treated as a failed decode and falls back to local ASR.
+        Ok(t) if !t.is_empty() && t.chars().any(|c| c.is_ascii_alphabetic()) => {
             eprintln!("[asr] {} cloud: {t}", p.label());
             Some(t)
+        }
+        Ok(t) if !t.is_empty() => {
+            eprintln!("[asr] {} cloud: rejected non-English hallucination: {t}", p.label());
+            None
         }
         Ok(_) => {
             eprintln!("[asr] {} cloud: empty transcript", p.label());
