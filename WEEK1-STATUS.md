@@ -15,8 +15,8 @@ roadmap: `handoff/docs/ROADMAP.md`.
 | Branch | Contains | Status |
 |---|---|---|
 | `wip/week1-baseline` | WIP commit `1807c50` — the uncommitted jarvis-rs changes that existed before kickoff | baseline snapshot |
-| `week1-hermes` | `1807c50` + `c62ebb7` — Hermes agent's Week 1 implementation | DONE (see below) |
-| `week1-opencode` | `1807c50` only | agent died on network error, no changes |
+| `week1-hermes` | `1807c50` + `c62ebb7` + `ab0c20e` — Hermes Week 1 impl + Devin fixes | DONE, corpus 707/707 |
+| `week1-opencode` | `1807c50` only | agent died on network error, no changes; session `ses_d685b244` resumable via `opencode run -c` in that worktree |
 
 ## Hermes result (`week1-hermes`, commit c62ebb7)
 
@@ -39,21 +39,33 @@ roadmap: `handoff/docs/ROADMAP.md`.
 Build green; `cargo test --release -p jarvis-core` green except one
 ignored Windows-only integration test.
 
-### Known issues to fix before demo
+### Review pass (commit `ab0c20e`, 2026-12-21)
 
-1. Corpus diff 701/704 — three mismatches:
-   - "open new tab" → `new_tab` instead of `web_tab` (needs ruling)
-   - **"write an email to my boss" → `type` instead of chat (regression,
-     must fix)**
-   - "open the calculator and multiply 12 by 8" → `web_task` instead of
-     composed launch_app (needs triage)
-2. No real-audio verification — endpointing changes are untested with a
+Hermes' report listed 3 corpus failures; on inspection only 1 remained
+(the other two were fixed before its commit). Fixed the last one plus a
+latent gap:
+
+- "multiply 12 by 8" and friends fell through to the teach-me
+  chat_reflex; "open the calculator and multiply 12 by 8" got swallowed
+  whole into a nonsense Google query by the open-app fallback.
+- Added a deterministic arithmetic rule in `fast_plan` (infix +
+  verb-first forms → `web_task` "search for what is ..."), and
+  arithmetic verbs to `looks_like_action` so the composer splits them.
+- Corpus updated: the calc phrase now expects `launch_app|web_task`
+  (both halves actually execute — opens calc AND gets the answer).
+- Result: **707/707 corpus pass, all cargo tests green.**
+
+### Remaining known issues
+
+1. No real-audio verification — endpointing changes are untested with a
    mic. Run `jarvis wake`/`jarvis live` on Windows and check
    `logs/commands.jsonl` for real success rate + p50 latency.
-3. `jarvis-rs/HANDOFF.md` was never read by the agent — env-var wiring
+2. `jarvis-rs/HANDOFF.md` was never read by the agent — env-var wiring
    docs unverified.
-4. HUD feed not visually verified (rune-hud not built; Electron HUD not
+3. HUD feed not visually verified (rune-hud not built; Electron HUD not
    pointed at the new server).
+4. OpenCode never produced an implementation — `week1-hermes` is the
+   only Week 1 candidate unless the opencode session is resumed.
 
 ## To resume
 
